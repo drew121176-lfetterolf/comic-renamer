@@ -1,0 +1,44 @@
+'use strict';
+const {app,BrowserWindow,dialog,ipcMain,shell,Menu,net}=require('electron');
+const path=require('path');
+const {createHost}=require('./host');
+const SHOT=process.env.CR_SHOT_SCRIPT||null;
+let win,host;
+if(process.env.CR_USERDATA)app.setPath('userData',process.env.CR_USERDATA);
+function createWindow() {
+ win=new BrowserWindow({width:+process.env.CR_W||1440,height:+process.env.CR_H||900,minWidth:900,minHeight:620,
+  backgroundColor:'#101216',title:'Comic Renamer',autoHideMenuBar:true,show:!SHOT||!!process.env.CR_SHOW,
+  icon:path.join(__dirname,'icon.png'),
+  webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+ win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+ win.webContents.on('will-navigate',e=>e.preventDefault());
+ win.on('close',e=>{if(host&&host.isBusy()){e.preventDefault();dialog.showMessageBox(win,{type:'info',message:'Please wait for the current operation to finish.',detail:'You can cancel a scan or online lookup from the main window.'});}});
+ win.loadFile(path.join(__dirname,'renderer','index.html'));
+ if(SHOT)win.webContents.once('did-finish-load',()=>require(SHOT)(win,{app,host}).catch(e=>{console.error('SHOT FAILED',e);app.exit(1);}));
+}
+app.whenReady().then(()=>{
+ Menu.setApplicationMenu(null);
+ host=createHost({
+  dataDir:path.join(app.getPath('userData'),'data'),
+  fetch:(u,o)=>net.fetch(u,o),
+  progress:p=>{if(win&&!win.isDestroyed())win.webContents.send('cr:progress',p);},
+  pickFolder:async()=>{
+   if(process.env.CR_PICK)return process.env.CR_PICK;
+   const r=await dialog.showOpenDialog(win,{title:'Choose your comic book folder',properties:['openDirectory','dontAddToRecent']});
+   return r.canceled||!r.filePaths.length?null:r.filePaths[0];
+  },
+  pickFiles:async()=>{
+   const r=await dialog.showOpenDialog(win,{title:'Add comic books',properties:['openFile','multiSelections','dontAddToRecent'],
+    filters:[{name:'Comic books',extensions:['cbz','cbr','cb7','cbt','pdf','epub']}]});
+   return r.canceled?[]:r.filePaths;
+  }
+ });
+ ipcMain.handle('cr:call',async(_e,method,args)=>{
+  try {
+   if(method==='openHelp'){await shell.openExternal('https://comicvine.gamespot.com/api/');return {ok:true,v:true};}
+   return {ok:true,v:await host.call(String(method),args)};
+  }catch(e){return {ok:false,v:(e&&e.message)||String(e)};}
+ });
+ createWindow();
+});
+app.on('window-all-closed',()=>app.quit());

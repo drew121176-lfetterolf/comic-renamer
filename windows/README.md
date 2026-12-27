@@ -1,0 +1,38 @@
+# Comic Renamer for Windows 1.0.0
+
+Renames .cbz, .cbr, .cb7, .cbt, .pdf and .epub comic books using embedded metadata, filenames and optional online lookups.
+
+Default format:
+
+    {series} - {issue} ({publisher}) - {date}
+    Batman - 001 (DC Comics) - 2016-06-15.cbz
+
+## Install
+- **Comic-Renamer-Setup-1.0.0.exe**: 64-bit Windows installer.
+- **Comic-Renamer-1.0.0-portable.exe**: portable version, no installation required.
+
+The executables are not code-signed. If Windows SmartScreen appears, choose **More info**, then **Run anyway**.
+
+## Use
+1. Choose a folder, enter a local or UNC network path (for example, the path to a shared Comics folder), add individual files, or drag files and folders into the window.
+2. Review the dry-run preview. Nothing changes until you select **Rename Selected** and confirm.
+3. Use **Edit** to search online or correct metadata. **Batch Edit** applies shared fields to selected comics while preserving each issue number.
+4. Use **Look Up Online** to fill metadata for selected comics.
+5. **Undo Last Batch** restores the previous names. Undo history persists between launches.
+
+Existing files and duplicate destination names are never overwritten.
+
+## Metadata and settings
+Embedded ComicInfo.xml is read directly from CBZ files without external tools. CBR and CB7 files use an installed 7-Zip, UnRAR or compatible archive tool; otherwise the app falls back to the filename. CBT and EPUB metadata are also read directly.
+
+Settings let you edit the filename template, choose issue padding, switch between full dates and years, and enter a free Comic Vine API key from https://comicvine.gamespot.com/api/. Comic Vine can supply the store release date or cover date. Without a key, Wikipedia and Open Library provide series-level publisher information; enter individual issue dates manually if those services do not provide them.
+
+Settings, saved metadata corrections and undo history are stored in the Windows user profile under AppData\Roaming\Comic Renamer\data. The API key is stored locally.
+
+## Build and test
+    npm install
+    npm test
+    bash test/run-e2e.sh
+    npm run build:win
+
+The Windows build uses the same Electron and electron-builder setup as the previous renamer apps. On Linux, Wine is used to edit the executable resources.
