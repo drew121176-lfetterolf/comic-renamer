@@ -35,4 +35,4 @@ Settings, saved metadata corrections and undo history are stored in the Windows 
     bash test/run-e2e.sh
     npm run build:win
 
-The Windows build uses the same Electron and electron-builder setup as the previous renamer apps. The build downloads an Electron Builder Wine toolset when building on Linux.
+The Windows build uses the same Electron and electron-builder setup as the previous renamer apps. On Linux, Wine is used to edit the executable resources.

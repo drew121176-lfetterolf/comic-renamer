@@ -65,9 +65,6 @@
     "electronLanguages": [
       "en-US"
     ],
-    "compression": "maximum",
-    "toolsets": {
-      "wine": "1.0.1"
-    }
+    "compression": "maximum"
   }
 }
