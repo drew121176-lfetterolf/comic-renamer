@@ -1,0 +1,299 @@
+'use strict';
+const fs=require('fs'),path=require('path'),crypto=require('crypto');
+const C=require('./renderer/core');
+const {extract}=require('./archive');
+const {createLookup,mergeOnline}=require('./lookup');
+const SKIP=/^(\$RECYCLE\.BIN|System Volume Information|@eaDir|#recycle|#snapshot|\.Trash.*|\.recycle)$/i;
+const key=p=>{const r=path.resolve(p);return process.platform==='win32'?r.toLowerCase():r;};
+function exists(p){try{fs.lstatSync(p);return true;}catch(e){if(e.code==='ENOENT')return false;throw e;}}
+function normalizeInput(p) {
+ let s=String(p||'').trim();
+ if((s.startsWith('"')&&s.endsWith('"'))||(s.startsWith("'")&&s.endsWith("'")))s=s.slice(1,-1);
+ if(!s)throw new Error('Choose a folder or enter a folder path.');
+ if(process.platform==='win32') {
+   s=s.replace(/\//g,'\\');
+   if(s.startsWith('\\\\')&&!/^\\\\(?:\?\\UNC\\|[^\\]+\\[^\\]+)/i.test(s))throw new Error('Enter a complete network path, such as \\\\server\\share\\Comics.');
+ }
+ return path.resolve(s);
+}
+function conflictOnDisk(from,to,listing) {
+ const dir=path.dirname(to),name=path.basename(to).toLowerCase();
+ const names=listing||fs.readdirSync(dir);
+ const hit=names.find(n=>n.toLowerCase()===name);
+ if(hit!==undefined) {
+   const actual=path.join(dir,hit);
+   if(actual===from)return false;
+   if(process.platform==='win32'&&actual.toLowerCase()===from.toLowerCase()&&path.basename(from)===hit)return false;
+   return true;
+ }
+ return exists(to)&&to!==from;
+}
+function safeMove(from,to) {
+ if(from===to)return;
+ if(!exists(from))throw new Error('The original file no longer exists.');
+ if(path.dirname(from)!==path.dirname(to))throw new Error('Renaming must stay in the same folder.');
+ if(/[\\/]/.test(path.basename(to)))throw new Error('Invalid destination.');
+ if(conflictOnDisk(from,to))throw new Error('A file with the destination name already exists. Nothing was overwritten.');
+ const caseOnly=process.platform==='win32'&&from.toLowerCase()===to.toLowerCase();
+ if(caseOnly) {
+   const tmp=path.join(path.dirname(from),'.comic-rename-'+crypto.randomUUID()+'.tmp');
+   fs.renameSync(from,tmp);
+   try{fs.renameSync(tmp,to);}catch(e){if(!exists(from))fs.renameSync(tmp,from);throw e;}
+   return;
+ }
+ // Creating a hard link fails atomically if another process creates the destination.
+ try {
+   fs.linkSync(from,to);
+ } catch(e) {
+   if(e.code==='EEXIST')throw new Error('A file with the destination name already exists. Nothing was overwritten.');
+   if(!['EPERM','EACCES','ENOTSUP','EOPNOTSUPP','ENOSYS','EXDEV','EINVAL','EISDIR','UNKNOWN'].includes(e.code))throw e;
+   // Some NAS, FAT and exFAT volumes do not support hard links.
+   // Exclusive copying preserves the no-overwrite guarantee on those volumes.
+   if(e.code==='EACCES'&&process.platform!=='win32')throw e;
+   let created=false;
+   try {
+     const input=fs.openSync(from,'r');
+     try {
+       const output=fs.openSync(to,'wx');created=true;
+       try {
+         const buf=Buffer.allocUnsafe(1024*1024);let n;
+         while((n=fs.readSync(input,buf,0,buf.length,null))>0) {
+           let written=0;while(written<n)written+=fs.writeSync(output,buf,written,n-written);
+         }
+       }finally{fs.closeSync(output);}
+     }finally{fs.closeSync(input);}
+     const st=fs.statSync(from);try{fs.utimesSync(to,st.atime,st.mtime);}catch{}
+     fs.unlinkSync(from);
+   }catch(err) {
+     if(created){try{fs.unlinkSync(to);}catch{}}
+     throw err;
+   }
+   return;
+ }
+ try{fs.unlinkSync(from);}catch(e){try{fs.unlinkSync(to);}catch{}throw e;}
+}
+function createHost(opts) {
+ const dir=opts.dataDir;fs.mkdirSync(dir,{recursive:true});
+ const load=(name,def)=>{try{return JSON.parse(fs.readFileSync(path.join(dir,name),'utf8'));}catch(e){if(e.code==='ENOENT')return def;throw new Error('Cannot read '+name+': '+e.message);}};
+ const save=(name,data)=>{const p=path.join(dir,name);fs.writeFileSync(p+'.tmp',JSON.stringify(data,null,2),{mode:0o600});fs.renameSync(p+'.tmp',p);};
+ let settings=Object.assign({},C.DEFAULTS,load('settings.json',{}));
+ let remembered=load('metadata.json',{});
+ let history=load('undo.json',[]);
+ let rows=[],nextId=1,root='',lastPaths=[],busy=false,cancel=false;
+ const lookup=createLookup(opts.fetch||globalThis.fetch);
+ const progress=p=>{if(opts.progress)opts.progress(p);};
+ function validateSettings(input) {
+   const s=Object.assign({},settings,input);
+   s.template=String(s.template||'').trim();
+   if(!s.template)throw new Error('Enter a filename template.');
+   const tokens=[...s.template.matchAll(/\{([^{}]*)\}/g)].map(m=>m[1]);
+   if(!tokens.length||tokens.some(t=>!['series','issue','volume','publisher','date','year','title'].includes(t)))throw new Error('Use at least one valid filename token.');
+   if(/[{}]/.test(s.template.replace(/\{[^{}]*\}/g,'')))throw new Error('The filename template contains an unmatched brace.');
+   s.padding=Number(s.padding);
+   if(!Number.isInteger(s.padding)||s.padding<1||s.padding>6)throw new Error('Issue padding must be between 1 and 6 digits.');
+   if(!['YYYY-MM-DD','YYYY'].includes(s.dateFormat))throw new Error('Invalid date format.');
+   if(!['store_date','cover_date'].includes(s.dateSource))throw new Error('Invalid publication date preference.');
+   for(const f of ['recursive','online','allowIncomplete'])s[f]=!!s[f];
+   s.comicVineKey=String(s.comicVineKey||'').trim();
+   return s;
+ }
+ function view() {
+   const listings=new Map(),counts=new Map();
+   const result=rows.map(r=>{
+     const name=path.basename(r.path),ext=path.extname(r.path);
+     const proposed=C.render(r.meta,settings,ext);
+     const target=path.join(path.dirname(r.path),proposed);
+     const k=path.dirname(target).toLowerCase()+'\0'+proposed.toLowerCase();
+     counts.set(k,(counts.get(k)||0)+1);
+     return Object.assign({},r,{meta:Object.assign({},r.meta),name,proposed,target,k});
+   });
+   for(const r of result) {
+     const d=path.dirname(r.path);
+     if(!listings.has(d)){try{listings.set(d,fs.readdirSync(d));}catch{listings.set(d,null);}}
+     const list=listings.get(d);
+     r.detail='';
+     if(!list){r.status='Conflict';r.detail='The folder is unavailable.';}
+     else if(counts.get(r.k)>1||conflictOnDisk(r.path,r.target,list)){r.status='Conflict';r.detail=counts.get(r.k)>1?'Multiple files would get the same name.':'A file with this name already exists.';}
+     else if(r.name===r.proposed)r.status='Unchanged';
+     else if(!r.meta.publisher||!r.meta.date)r.status=!r.meta.publisher&&!r.meta.date?'Missing Publisher & Date':!r.meta.publisher?'Missing Publisher':'Missing Date';
+     else r.status='Ready';
+     r.canRename=r.status==='Ready'||(r.status.startsWith('Missing')&&settings.allowIncomplete);
+     if(!r.meta.series){r.canRename=false;r.detail='Enter a series name.';}
+     if(r.error)r.detail=r.error;
+     delete r.k;
+   }
+   return {rows:result,settings:Object.assign({},settings),root,canUndo:history.some(b=>b.items.length),undoCount:history.length};
+ }
+ function remember(r) {
+   if(r.source==='Manual'||r.manual)remembered[key(r.path)]={meta:r.meta,source:r.source};
+ }
+ function persistMemory(){save('metadata.json',remembered);}
+ async function scan(a={}) {
+   let paths=a.paths;
+   if(!paths) {
+     if(a.root){root=normalizeInput(a.root);paths=[root];}
+     else paths=lastPaths;
+   } else if(!a.append) {
+     root=paths.length===1&&exists(paths[0])&&fs.statSync(paths[0]).isDirectory()?path.resolve(paths[0]):'';
+   }
+   if(!paths||!paths.length)throw new Error('Choose a folder first.');
+   paths=paths.map(normalizeInput);
+   const files=[],seen=new Set(),warnings=[];
+   const walk=(p,explicit)=>{
+     let st;
+     try{st=explicit?fs.statSync(p):fs.lstatSync(p);}catch(e){if(explicit)throw new Error('Cannot open '+p+'. Check that the drive or network share is connected.');warnings.push('Cannot read '+p);return;}
+     if(st.isSymbolicLink())return;
+     if(st.isDirectory()) {
+       let ents;try{ents=fs.readdirSync(p,{withFileTypes:true});}catch(e){if(explicit)throw e;warnings.push('Cannot read '+p);return;}
+       ents.sort((x,y)=>x.name.localeCompare(y.name,undefined,{numeric:true,sensitivity:'base'}));
+       for(const e of ents) {
+         if(e.isSymbolicLink())continue;
+         if(e.isDirectory()){if(settings.recursive&&!SKIP.test(e.name)&&!e.name.startsWith('.'))walk(path.join(p,e.name),false);}
+         else if(e.isFile()&&C.EXT.test(e.name)&&!e.name.startsWith('._'))walk(path.join(p,e.name),false);
+       }
+     }else if(st.isFile()&&C.EXT.test(p)&&!seen.has(key(p))){seen.add(key(p));files.push(p);}
+   };
+   for(const p of paths)walk(p,true);
+   if(!a.append)rows=[];
+   lastPaths=a.append?[...new Set(lastPaths.concat(paths))]:paths;
+   const existing=new Set(rows.map(r=>key(r.path)));
+   cancel=false;
+   for(let i=0;i<files.length;i++) {
+     if(cancel)break;
+     const p=files[i];if(existing.has(key(p)))continue;
+     progress({type:'scan',current:i+1,total:files.length,name:path.basename(p)});
+     const parsed=C.parseFilename(path.basename(p));
+     const embedded=await extract(p,opts.archiveOptions||{});
+     const meta=Object.assign({},parsed,embedded.meta);
+     // Keep a more precise filename date when embedded metadata only has the same year/month.
+     if(embedded.meta.date&&parsed.date&&parsed.date.length>embedded.meta.date.length&&parsed.date.startsWith(embedded.meta.date))meta.date=parsed.date;
+     const r={id:nextId++,path:p,meta,source:embedded.source||'Filename',warning:embedded.warning||'',selected:true};
+     if(remembered[key(p)]){r.meta=Object.assign({},remembered[key(p)].meta);r.source=remembered[key(p)].source;r.manual=true;}
+     rows.push(r);
+   }
+   if(settings.online&&!cancel)await doLookup(rows.filter(r=>files.includes(r.path)&&!r.manual).map(r=>r.id),true);
+   const v=view();v.warnings=warnings;return v;
+ }
+ function getRow(id){const r=rows.find(x=>x.id===Number(id));if(!r)throw new Error('File is no longer in the preview.');return r;}
+ async function doLookup(ids,automatic=false) {
+   const targets=rows.filter(r=>ids.map(Number).includes(r.id)&&!(automatic&&r.manual));
+   let matched=0;const errors=new Set();cancel=false;
+   for(let i=0;i<targets.length;i++) {
+     if(cancel)break;
+     const r=targets[i];
+     progress({type:'lookup',current:i+1,total:targets.length,name:path.basename(r.path)});
+     const res=await lookup.search(r.meta,settings);
+     res.errors.forEach(e=>errors.add(e));
+     const best=res.results.find(c=>c.score>=90);
+     if(best) {
+       const merged=mergeOnline(r.meta,r.source,best);
+       if(JSON.stringify(merged)!==JSON.stringify(r.meta)||r.source!=='ComicInfo.xml') {
+         r.meta=merged;r.source=best.source;r.manual=false;delete remembered[key(r.path)];
+       }
+       matched++;
+     }
+     // Avoid repeatedly waiting for network timeouts when offline.
+     if(!res.results.length&&res.errors.length&&res.errors.every(e=>/Could not reach/.test(e)))break;
+   }
+   persistMemory();
+   return Object.assign(view(),{matched,lookupErrors:[...errors]});
+ }
+ function cleanMeta(input) {
+   const out={};
+   for(const f of C.FIELDS)out[f]=String(input[f]==null?'':input[f]).trim();
+   if(!out.series)throw new Error('Series is required.');
+   if(!C.validInputDate(out.date))throw new Error('Enter a valid date: YYYY-MM-DD, YYYY-MM, or YYYY.');
+   out.publisher=C.normalizePublisher(out.publisher);
+   return out;
+ }
+ function transferMemory(from,to) {
+   lastPaths=lastPaths.map(p=>key(p)===key(from)?to:p);
+   if(remembered[key(from)]){remembered[key(to)]=remembered[key(from)];delete remembered[key(from)];}
+ }
+ function identity(p){const st=fs.statSync(p);return {size:st.size,ino:st.ino,mtimeMs:st.mtimeMs};}
+ const M={
+   state(){return view();},
+   async pickFolder(){const p=await opts.pickFolder();return p?scan({root:p}):view();},
+   async pickFiles(){const p=opts.pickFiles?await opts.pickFiles():[];return p&&p.length?scan({paths:p,append:rows.length>0}):view();},
+   scan,
+   clear(){rows=[];root='';lastPaths=[];return view();},
+   saveSettings(a){const s=validateSettings(a);save('settings.json',s);settings=s;return view();},
+   async testKey(a){const k=String(a.key||'').trim();if(!k)throw new Error('Enter a Comic Vine API key first.');return lookup.testKey(k);},
+   async search(a){const r=getRow(a.id);const meta=Object.assign({},r.meta,a.meta||{});return lookup.search(meta,settings,a.query?String(a.query).trim():undefined);},
+   lookup(a){return doLookup(a.ids||rows.map(r=>r.id));},
+   edit(a) {
+     const r=getRow(a.id),meta=cleanMeta(a.meta);
+     r.meta=meta;r.source=a.source==='ComicVine'?'ComicVine':['Wikipedia','OpenLibrary','Metron'].includes(a.source)?a.source:'Manual';
+     r.manual=true;r.error='';remember(r);persistMemory();return view();
+   },
+   batch(a) {
+     const ids=(a.ids||[]).map(Number);if(!ids.length)throw new Error('Select at least one file.');
+     const changes={};
+     for(const f of ['series','publisher','volume','date'])if(a.changes&&Object.prototype.hasOwnProperty.call(a.changes,f))changes[f]=String(a.changes[f]).trim();
+     if(!Object.keys(changes).length)throw new Error('Choose at least one field to apply.');
+     if('series'in changes&&!changes.series)throw new Error('Series cannot be empty.');
+     if('date'in changes&&!C.validInputDate(changes.date))throw new Error('Enter a valid publication date.');
+     if('publisher'in changes)changes.publisher=C.normalizePublisher(changes.publisher);
+     for(const id of ids){const r=getRow(id);Object.assign(r.meta,changes);r.source='Manual';r.manual=true;r.error='';remember(r);}
+     persistMemory();return view();
+   },
+   reset(a) {
+     // Resetting removes the saved override; the next rescan reloads the file.
+     const r=getRow(a.id);delete remembered[key(r.path)];persistMemory();
+     return extract(r.path,opts.archiveOptions||{}).then(e=>{r.meta=Object.assign(C.parseFilename(path.basename(r.path)),e.meta);r.source=e.source||'Filename';r.manual=false;r.error='';return view();});
+   },
+   rename(a) {
+     const ids=new Set((a.ids||[]).map(Number)),batch={time:new Date().toISOString(),items:[]},errors=[];
+     const initial=view();
+     for(const r of initial.rows) {
+       if(!ids.has(r.id))continue;
+       const live=getRow(r.id);
+       try {
+         const current=view().rows.find(x=>x.id===r.id);
+         if(!current.canRename)throw new Error(current.detail||current.status);
+         if(a.expected&&a.expected[r.id]!==undefined&&a.expected[r.id]!==current.proposed)throw new Error('The preview changed. Review the proposed filename and try again.');
+         const item={from:r.path,to:current.target,identity:identity(r.path),pending:true};
+         if(!history.includes(batch))history.push(batch);
+         batch.items.push(item);
+         save('undo.json',history);
+         try{safeMove(item.from,item.to);}catch(e){batch.items.pop();if(!batch.items.length)history.splice(history.indexOf(batch),1);save('undo.json',history);throw e;}
+         item.pending=false;
+         live.path=item.to;live.error='';transferMemory(item.from,item.to);
+         save('undo.json',history);persistMemory();
+       }catch(e){live.error=e.message;errors.push({name:path.basename(live.path),error:e.message});}
+     }
+     return Object.assign(view(),{renamed:batch.items.length,errors});
+   },
+   undo() {
+     const batch=history[history.length-1];
+     if(!batch)throw new Error('There is no rename batch to undo.');
+     let restored=0;const errors=[],remaining=[];
+     for(const item of batch.items.slice().reverse()) {
+       try {
+         if(item.pending&&exists(item.from)&&!exists(item.to))continue;
+         if(!exists(item.to))throw new Error('The renamed file is missing.');
+         const st=identity(item.to);
+         if(st.size!==item.identity.size||(item.identity.ino&&st.ino&&st.ino!==item.identity.ino))throw new Error('The renamed file has changed since this batch.');
+         safeMove(item.to,item.from);
+         transferMemory(item.to,item.from);
+         const r=rows.find(x=>key(x.path)===key(item.to));if(r){r.path=item.from;r.error='';}
+         restored++;
+       }catch(e){remaining.unshift(item);errors.push({name:path.basename(item.to),error:e.message});}
+     }
+     if(remaining.length)batch.items=remaining;else history.pop();
+     save('undo.json',history);persistMemory();
+     return Object.assign(view(),{restored,errors});
+   }
+ };
+ return {
+   async call(method,args={}) {
+     if(method==='cancel'){cancel=true;return true;}
+     if(!Object.prototype.hasOwnProperty.call(M,method))throw new Error('Unknown operation.');
+     if(busy)throw new Error('Another operation is in progress.');
+     busy=true;
+     try{return await M[method](args);}finally{busy=false;}
+   },
+   isBusy(){return busy;}
+ };
+}
+module.exports={createHost,safeMove,normalizeInput};
