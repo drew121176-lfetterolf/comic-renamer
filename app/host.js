@@ -237,6 +237,47 @@ function createHost(opts) {
      for(const id of ids){const r=getRow(id);Object.assign(r.meta,changes);r.source='Manual';r.manual=true;r.error='';remember(r);}
      persistMemory();return view();
    },
+   async batchSearch(a) {
+     const ids=(a.ids||[]).map(Number);if(!ids.length)throw new Error('Select at least one file.');
+     ids.forEach(getRow);
+     return lookup.batchSearch(a.query,settings);
+   },
+   async batchDates(a) {
+     const items=(a.ids||[]).map(getRow);
+     return lookup.volumeDates(a.volumeId,items,settings);
+   },
+   async batchFix(a) {
+     const ids=[...new Set((a.ids||[]).map(Number))];
+     if(!ids.length)throw new Error('Select at least one file.');
+     const items=ids.map(getRow),changes={};
+     for(const f of ['series','publisher','volume','date']) {
+       if(a.changes&&Object.prototype.hasOwnProperty.call(a.changes,f))changes[f]=String(a.changes[f]).trim();
+     }
+     if(!Object.keys(changes).length&&!a.refetchDates)throw new Error('Choose at least one field to apply.');
+     if('series'in changes&&!changes.series)throw new Error('Series cannot be empty.');
+     if('publisher'in changes&&!changes.publisher)throw new Error('Enter or choose a publisher, or uncheck Apply Publisher.');
+     if('date'in changes&&!C.validInputDate(changes.date))throw new Error('Enter a valid publication date.');
+     if('publisher'in changes)changes.publisher=C.normalizePublisher(changes.publisher);
+     if(a.refetchDates&&'date'in changes)throw new Error('Choose either a manual publication date or Comic Vine issue dates.');
+     let fetched={dates:{},missing:[]};
+     if(a.refetchDates)fetched=await lookup.volumeDates(a.volumeId,items,settings);
+     const allowed=['ComicVine','Wikipedia','OpenLibrary','Metron','Manual'];
+     for(const r of items) {
+       const sources=[];
+       for(const f of Object.keys(changes)) {
+         const src=a.sources&&a.sources[f];
+         sources.push(allowed.includes(src)?src:'Manual');
+       }
+       Object.assign(r.meta,changes);
+       if(a.refetchDates&&fetched.dates[r.id]){r.meta.date=fetched.dates[r.id];sources.push('ComicVine');}
+       if(sources.length) {
+         r.source=sources.find(src=>src!=='Manual')||'Manual';
+         r.manual=true;r.error='';remember(r);
+       }
+     }
+     persistMemory();
+     return Object.assign(view(),{updated:items.length,datesUpdated:Object.keys(fetched.dates).length,datesMissing:fetched.missing.length});
+   },
    reset(a) {
      // Resetting removes the saved override; the next rescan reloads the file.
      const r=getRow(a.id);delete remembered[key(r.path)];persistMemory();

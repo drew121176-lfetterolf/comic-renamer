@@ -1,7 +1,7 @@
 {
   "name": "comic-renamer",
   "productName": "Comic Renamer",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Renames comic books to Series - Issue (Publisher) - Date using embedded metadata, filenames and online lookups.",
   "author": "Lawrence Fetterolf",
   "license": "UNLICENSED",
@@ -10,7 +10,7 @@
   "scripts": {
     "start": "electron .",
     "build:win": "electron-builder --win nsis portable --x64 && node scripts/collect.mjs",
-    "test": "node --test test/comic.test.js"
+    "test": "node --test test/comic.test.js test/batch.test.js"
   },
   "devDependencies": {
     "electron": "^45.8.1",

@@ -61,3 +61,31 @@ td{padding-top:9px;padding-bottom:9px}
 @media(min-height:850px){main{padding-top:18px;padding-bottom:14px;gap:12px}.library{padding-top:13px;padding-bottom:13px}.folderbar{margin-top:10px}.stat{padding-top:8px;padding-bottom:8px}.tablehead{padding-top:12px;padding-bottom:12px}}
 
 .sub.nested{display:block}
+
+.batch-fix-button{box-shadow:0 0 0 3px rgba(245,189,80,.12)}
+.dialog.batch-dialog{width:1060px}
+.batch-dialog .dialoghead{padding:16px 24px 13px}
+.batch-dialog .dialogbody{padding:16px 24px}
+.batch-dialog .dialogfoot{padding:12px 24px}
+.batch-results{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin:10px 0 12px;max-height:166px;overflow:auto;font-size:12px}
+.batch-results>.muted,.batch-results>.hint{grid-column:1/-1}
+.batch-results .match{margin:0;padding:7px 10px}
+.batch-results .match b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.detected-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:10px 0 12px;border-bottom:1px solid var(--line);margin-bottom:14px}
+.detected-row .eyebrow{margin:0 5px 0 0}
+.detected{background:var(--card2);border:1px solid var(--line);border-radius:6px;padding:3px 8px;font-size:12px;color:#c4cbd7}
+.detected b{color:var(--muted);font-weight:500;margin-left:3px}
+.batch-fix-grid{display:grid;grid-template-columns:1fr 1.15fr;gap:22px}
+.batch-option{margin:0 0 7px;font-weight:600}
+.batch-chips{margin:9px 0 16px}.batch-chips .publishers{margin:0}
+.chip.active-pub{border-color:var(--accent);background:#342d1d;color:#f5cb78}
+.batch-refetch{margin-top:17px;white-space:normal}
+.batch-more{margin-top:18px;color:var(--muted);font-size:12px}.batch-more summary{cursor:pointer;margin-bottom:12px}
+.batch-preview{background:#111419;border:1px solid var(--line);border-radius:10px;padding:13px;min-width:0}
+.batch-preview>.eyebrow{margin-bottom:10px}
+.batch-preview-item{padding:8px 0;border-bottom:1px solid var(--line);font-size:12px;overflow-wrap:anywhere}
+.batch-preview-item:first-child{padding-top:0}
+.batch-preview-item .proposed{color:#f3d38f;margin:2px 0}
+.batch-preview-meta{display:flex;justify-content:space-between;gap:8px;color:var(--muted);font-size:11px}
+.batch-preview .hint{margin:9px 0 0}
+.batch-dialog .dialogbody>.hint{margin:12px 0 0}
