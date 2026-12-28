@@ -1317,7 +1317,16 @@ function createHost(opts) {
      const explicit=Array.isArray(a.ids)&&a.ids.length>0;
      const targetRows=explicit
        ? a.ids.map(id=>rows.find(x=>x.id===Number(id))).filter(Boolean)
-       : rows.filter(r=>!r.meta.series||!r.meta.issue||!r.meta.publisher||r.source==='Filename'||C.missingFields(r.meta,settings.template).length>0);
+       : rows.filter(r=>{
+           const meta=r.meta||{};
+           if(!meta.series||!meta.issue||!meta.publisher||r.source==='Filename')return true;
+           const template=String(settings.template||C.DEFAULTS.template);
+           return [...template.matchAll(/\{(\w+)\}/g)].some(([,token])=>{
+             const field=token==='year'||token==='decade'?'date':token==='letter'?'series':token;
+             if(!C.FIELDS.includes(field))return false;
+             return field==='date'?!C.normalizeDate(meta.date):!meta[field];
+           });
+         });
      const total=targetRows.length;
      let scanned=0,matched=0,barcodeHits=0,lastEngine=engine;
      if(opts.onProgress)opts.onProgress({type:'ocr-scan',current:0,total,name:''});

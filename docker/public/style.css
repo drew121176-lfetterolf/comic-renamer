@@ -91,9 +91,17 @@ tbody tr.selected{background:#19253a}
 .badge.src{background:#1e293b;color:#cbd5e1;font-weight:500}
 
 /* Hover Cover Preview */
-.hover-cover{position:fixed;z-index:90;pointer-events:none;background:#0d1016;border:1px solid #3a4559;border-radius:8px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,.65);max-width:220px}
+.hover-cover{position:fixed;left:auto;right:20px;top:84px;z-index:90;pointer-events:auto;cursor:zoom-in;background:#0d1016;border:1px solid #64748b;border-radius:8px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,.75);width:360px;max-width:calc(100vw - 40px);max-height:calc(100vh - 110px);overflow:hidden}
+.hover-cover[data-size="medium"]{width:240px}
+.hover-cover[data-size="large"]{width:360px}
+.hover-cover[data-size="xl"]{width:480px}
 .hover-cover.hidden{display:none}
-.hover-cover img{display:block;max-width:206px;max-height:300px;border-radius:4px}
+.hover-cover img{display:block;width:100%;height:auto;max-height:calc(100vh - 124px);object-fit:contain;border-radius:4px}
+.main-cover-cell{display:flex;align-items:flex-start;gap:8px}
+.main-cover-name{min-width:0;flex:1}
+.row-zoom-btn{flex:0 0 auto;padding:3px 6px;line-height:1.2}
+.row-zoom-btn:hover{background:var(--accent);border-color:var(--accent)}
+#mainCoverSize.hidden{display:none}
 
 /* Conflicts Tab */
 .conflicts-wrap{padding:0 16px 28px}

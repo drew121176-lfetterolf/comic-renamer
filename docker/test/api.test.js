@@ -202,7 +202,7 @@ describe('Comic Renamer Unraid Docker API Contract', () => {
     assert.deepEqual(r.data, {
       ok: true,
       app: 'Comic Renamer',
-      version: '1.3.0',
+      version: '1.3.1',
       comicsRoot,
       configDir
     });
@@ -927,4 +927,73 @@ describe('Comic Renamer Unraid Docker v1.3.0 Cover Scanning & Visual Duplicates'
     assert.equal(typeof parsed.easyocrAvailable, 'boolean');
     assert.equal(typeof parsed.cudaAvailable, 'boolean');
   });
+});
+
+it('POST /api/ocr-scan with an empty object automatically scans comics with missing template fields', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'comic-renamer-v131-'));
+  const comics = path.join(tmp, 'comics');
+  const config = path.join(tmp, 'config');
+  fs.mkdirSync(comics);
+  fs.mkdirSync(config);
+  let srv;
+  try {
+    const imagePath = path.join(tmp, 'cover.png');
+    require('child_process').execFileSync('python3', ['-c',
+      "from PIL import Image; import sys; Image.new('RGB',(400,600),'white').save(sys.argv[1])", imagePath]);
+    const image = fs.readFileSync(imagePath);
+    const add = (name, extra) => fs.writeFileSync(path.join(comics, name), makeZip([
+      { name: '001.png', data: image },
+      { name: 'ComicInfo.xml', data: '<ComicInfo><Series>Batman</Series><Number>1</Number><Publisher>DC Comics</Publisher>' + extra + '</ComicInfo>' }
+    ]));
+    add('Batman 001 missing date.cbz', '');
+    add('Batman 002 complete.cbz', '<Year>2020</Year><Month>1</Month>');
+    srv = createServer({ comicsRoot: comics, configDir: config, port: 0, bindHost: '127.0.0.1' });
+    await new Promise(resolve => srv.server.listen(0, '127.0.0.1', resolve));
+    const base = 'http://127.0.0.1:' + srv.server.address().port;
+    const req = async (method, url, body) => {
+      const res = await fetch(base + url, {
+        method,
+        headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
+        body: body !== undefined ? JSON.stringify(body) : undefined
+      });
+      return { status: res.status, json: await res.json() };
+    };
+    assert.equal((await req('POST', '/api/settings', { coverOcrEngine: 'cpu', online: false, template: '{series} - {issue} ({publisher}) - {date}' })).status, 200);
+    assert.equal((await req('POST', '/api/scan', { path: comics, recursive: true })).status, 200);
+    const state = (await req('GET', '/api/state')).json;
+    assert.equal(state.rows.length, 2);
+    for (const row of state.rows) {
+      assert.notEqual(row.source, 'Filename');
+      assert.equal(row.series, 'Batman');
+      assert.equal(row.publisher, 'DC Comics');
+    }
+
+    const start = await req('POST', '/api/ocr-scan', {});
+    assert.equal(start.status, 202);
+    assert.equal(start.json.started, true);
+    let prog;
+    const deadline = Date.now() + 30000;
+    do {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      prog = (await req('GET', '/api/progress')).json;
+    } while (prog.running && Date.now() < deadline);
+    assert.equal(prog.running, false);
+    assert.equal(prog.done, true);
+    assert.equal(prog.error, null);
+    assert.equal(prog.summary.scanned, 1, 'Only the comic missing its date should be scanned');
+
+    const sync = await req('POST', '/api/ocr-scan', { async: false });
+    assert.equal(sync.status, 200);
+    assert.equal(sync.json.scanned, 1);
+
+    const emptyIds = await req('POST', '/api/ocr-scan', { ids: [], async: false });
+    assert.equal(emptyIds.status, 200);
+    assert.equal(emptyIds.json.scanned, 1);
+  } finally {
+    if (srv) {
+      srv.host.close();
+      await new Promise(resolve => srv.server.close(resolve));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

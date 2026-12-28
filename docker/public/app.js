@@ -169,7 +169,7 @@
           <div class="brand">
             <img src="/logo.png" alt="Logo">
             <h1>Comic Renamer</h1>
-            <span class="pill" id="versionPill">Unraid Docker v1.3.0</span>
+            <span class="pill" id="versionPill">Unraid Docker v1.3.1</span>
             <span id="gcdPillWrap"></span>
           </div>
           <div class="actions">
@@ -194,8 +194,18 @@
 
         <div class="tabs-bar">
           <div class="tabs" id="tabsArea"></div>
+          <div class="actions">
+          <div class="actions hidden" id="mainCoverSize" role="group" aria-label="Cover preview size">
+            <span class="hint">Cover size</span>
+            <div class="size-toggle">
+              <button type="button" data-main-cover-size="medium">Medium</button>
+              <button type="button" data-main-cover-size="large">Large</button>
+              <button type="button" data-main-cover-size="xl">XL</button>
+            </div>
+          </div>
           <div class="search-box">
             <input id="inpSearch" type="text" value="" placeholder="Filter comics…" autocomplete="off" spellcheck="false">
+          </div>
           </div>
         </div>
 
@@ -214,6 +224,27 @@
     document.getElementById('btnBrowse').onclick = () => openBrowseModal(S.scanPath, 'scan');
     document.getElementById('btnScan').onclick = () => doScan();
     document.getElementById('btnSettings').onclick = () => openSettingsModal();
+    document.querySelectorAll('[data-main-cover-size]').forEach(btn => {
+      btn.onclick = () => {
+        S.coverSize = btn.dataset.mainCoverSize;
+        saveCoverSize(S.coverSize);
+        syncCoverSize();
+      };
+    });
+  }
+
+  function syncCoverSize() {
+    const toggle = document.getElementById('mainCoverSize');
+    if (toggle) {
+      toggle.classList.toggle('hidden', S.tab === 'conflict' || S.tab === 'visual');
+      toggle.querySelectorAll('[data-main-cover-size]').forEach(btn => {
+        const active = btn.dataset.mainCoverSize === S.coverSize;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
+      });
+    }
+    const hoverBox = document.getElementById('hoverCover');
+    if (hoverBox) hoverBox.dataset.size = S.coverSize;
   }
 
   function renderToast() {
@@ -254,7 +285,7 @@
 
   function renderHeaderAndToolbar() {
     const verPill = document.getElementById('versionPill');
-    if (verPill) verPill.textContent = 'Unraid Docker v' + (S.health ? S.health.version : '1.3.0');
+    if (verPill) verPill.textContent = 'Unraid Docker v' + (S.health ? S.health.version : '1.3.1');
 
     const gcd = S.state.gcdStatus || {};
     const gcdPillWrap = document.getElementById('gcdPillWrap');
@@ -395,8 +426,13 @@
             <tr class="${sel.has(r.id) ? 'selected' : ''}" data-row-id="${r.id}">
               <td class="col-chk"><input type="checkbox" class="row-chk" data-id="${r.id}" ${sel.has(r.id) ? 'checked' : ''}></td>
               <td class="col-cur wrap-text cover-hover-target" data-cover-id="${r.id}" data-cover-v="${Math.round(r.mtimeMs || 0)}">
-                <div>${esc(r.name)}</div>
-                <div class="sub-path">${esc(r.relPath)} · ${fmtBytes(r.size)}</div>
+                <div class="main-cover-cell">
+                  <button type="button" class="sm row-zoom-btn" data-row-zoom="${r.id}" title="View full-resolution cover" aria-label="View full-resolution cover of ${esc(r.name)}">🔍</button>
+                  <div class="main-cover-name">
+                    <div>${esc(r.name)}</div>
+                    <div class="sub-path">${esc(r.relPath)} · ${fmtBytes(r.size)}</div>
+                  </div>
+                </div>
               </td>
               <td class="col-new wrap-text">
                 <div>${esc(r.proposedName)}</div>
@@ -559,6 +595,8 @@
   function renderMain() {
     const mainEl = document.getElementById('mainContent');
     if (!mainEl) return;
+    syncCoverSize();
+    hideHoverCover();
     const prevScroll = mainEl.scrollTop;
     mainEl.innerHTML = S.tab === 'conflict' ? renderConflicts() : S.tab === 'visual' ? renderVisualDuplicates() : renderTable();
     mainEl.scrollTop = prevScroll;
@@ -572,7 +610,7 @@
     const lc = S.state.lookupCache || {};
     f.innerHTML = `
       <span>Root: ${esc(S.state.root || (S.health && S.health.comicsRoot) || '/comics')} · ${c.all.toLocaleString()} comic(s)</span>
-      <span>v${esc(S.health ? S.health.version : '1.3.0')} · Publisher memory: ${S.state.publisherMemoryCount || 0} · Lookup cache: ${lc.entries || 0} (${fmtBytes(lc.bytes || 0)})</span>
+      <span>v${esc(S.health ? S.health.version : '1.3.1')} · Publisher memory: ${S.state.publisherMemoryCount || 0} · Lookup cache: ${lc.entries || 0} (${fmtBytes(lc.bytes || 0)})</span>
     `;
   }
 
@@ -595,6 +633,42 @@
       }
     }
     return null;
+  }
+
+  let hoverHideTimer = null;
+  let hoverGeneration = 0;
+  let hoverCoverId = null;
+
+  function hideHoverCover() {
+    clearTimeout(hoverHideTimer);
+    hoverGeneration++;
+    hoverCoverId = null;
+    const box = document.getElementById('hoverCover');
+    if (box) box.classList.add('hidden');
+  }
+  function scheduleHideHoverCover() {
+    clearTimeout(hoverHideTimer);
+    hoverHideTimer = setTimeout(hideHoverCover, 350);
+  }
+  function openMainCover(id) {
+    const row = S.state.rows.find(r => Number(r.id) === Number(id));
+    if (!row) return;
+    hideHoverCover();
+    const ext = (String(row.name || '').match(/\.[^.]+$/) || [''])[0];
+    openCoverLightbox({
+      ...row,
+      format: row.format || ext,
+      fullCoverUrl: '/api/cover/' + row.id + '?size=full&v=' + Math.round(row.mtimeMs || 0)
+    }, null);
+  }
+  {
+    const box = document.getElementById('hoverCover');
+    box.addEventListener('mouseenter', () => clearTimeout(hoverHideTimer));
+    box.addEventListener('mouseleave', () => scheduleHideHoverCover());
+    box.addEventListener('click', () => {
+      if (hoverCoverId !== null) openMainCover(hoverCoverId);
+    });
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') hideHoverCover(); });
   }
 
   function bindMainEvents(mainEl) {
@@ -635,23 +709,49 @@
       btn.onclick = () => openEditModal(Number(btn.dataset.edit));
     });
 
-    // Hover cover preview
-    const hoverBox = document.getElementById('hoverCover');
-    const hoverImg = document.getElementById('hoverCoverImg');
+    mainEl.querySelectorAll('[data-row-zoom]').forEach(btn => {
+      btn.onclick = e => {
+        e.stopPropagation();
+        openMainCover(Number(btn.dataset.rowZoom));
+      };
+    });
+
+    // Fixed cover preview: stays on the right side of the viewport.
     mainEl.querySelectorAll('.cover-hover-target').forEach(el => {
-      el.onmouseenter = e => {
+      el.onmouseenter = () => {
+        if (document.getElementById('modalRoot').childElementCount) return;
+        clearTimeout(hoverHideTimer);
+        const hoverBox = document.getElementById('hoverCover');
+        const hoverImg = document.getElementById('hoverCoverImg');
+        const id = Number(el.dataset.coverId);
         const v = el.dataset.coverV || '0';
-        hoverImg.src = '/api/cover/' + el.dataset.coverId + '?size=card&v=' + v;
-        hoverImg.onload = () => hoverBox.classList.remove('hidden');
-        hoverImg.onerror = () => hoverBox.classList.add('hidden');
-        hoverBox.style.left = Math.min(window.innerWidth - 230, e.clientX + 18) + 'px';
-        hoverBox.style.top = Math.min(window.innerHeight - 320, e.clientY + 12) + 'px';
+        const src = '/api/cover/' + id + '?size=card&v=' + v;
+        hoverCoverId = id;
+        const generation = ++hoverGeneration;
+        hoverBox.dataset.size = S.coverSize;
+        const mainTop = mainEl.getBoundingClientRect().top;
+        const top = Math.max(12, Math.min(Math.round(mainTop + 12), Math.round(window.innerHeight / 3)));
+        hoverBox.style.top = top + 'px';
+        hoverBox.style.maxHeight = 'calc(100vh - ' + (top + 16) + 'px)';
+        hoverImg.style.maxHeight = 'calc(100vh - ' + (top + 32) + 'px)';
+        hoverImg.onload = () => {
+          if (generation === hoverGeneration && hoverCoverId !== null) hoverBox.classList.remove('hidden');
+        };
+        hoverImg.onerror = () => {
+          if (generation === hoverGeneration) hoverBox.classList.add('hidden');
+        };
+        if (hoverImg.getAttribute('src') !== src) {
+          hoverBox.classList.add('hidden');
+          hoverImg.src = src;
+        } else if (hoverImg.complete && hoverImg.naturalWidth > 0) {
+          hoverBox.classList.remove('hidden');
+        }
       };
-      el.onmousemove = e => {
-        hoverBox.style.left = Math.min(window.innerWidth - 230, e.clientX + 18) + 'px';
-        hoverBox.style.top = Math.min(window.innerHeight - 320, e.clientY + 12) + 'px';
-      };
-      el.onmouseleave = () => hoverBox.classList.add('hidden');
+      const row = el.closest('tr');
+      if (row) {
+        row.onmouseenter = () => clearTimeout(hoverHideTimer);
+        row.onmouseleave = () => scheduleHideHoverCover();
+      }
     });
 
     // Cover size toggle (Medium / Large / XL)
@@ -659,6 +759,7 @@
       btn.onclick = () => {
         S.coverSize = btn.dataset.coverSize;
         saveCoverSize(S.coverSize);
+        syncCoverSize();
         renderMain();
       };
     });
