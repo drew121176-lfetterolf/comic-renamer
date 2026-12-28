@@ -89,3 +89,8 @@ td{padding-top:9px;padding-bottom:9px}
 .batch-preview-meta{display:flex;justify-content:space-between;gap:8px;color:var(--muted);font-size:11px}
 .batch-preview .hint{margin:9px 0 0}
 .batch-dialog .dialogbody>.hint{margin:12px 0 0}
+
+.install-banner{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:11px 16px;border:1px solid #6e5a30;background:#262218;border-radius:10px;flex:none}
+.install-banner b{display:block;color:#f5cb78;font-size:13px}.install-banner span{display:block;color:#c8c2b5;font-size:12px;margin-top:2px}
+.row-actions{display:flex;flex-direction:column;gap:3px;align-items:stretch}.row-actions .edit{padding:2px 6px}
+button.warn{color:#ffb3b3;border-color:#70404a;background:#352126}

@@ -2,8 +2,9 @@
 const {app,BrowserWindow,dialog,ipcMain,shell,Menu,net}=require('electron');
 const path=require('path');
 const {createHost}=require('./host');
+const {createInstaller}=require('./installer');
 const SHOT=process.env.CR_SHOT_SCRIPT||null;
-let win,host;
+let win,host,installer;
 if(process.env.CR_USERDATA)app.setPath('userData',process.env.CR_USERDATA);
 function createWindow() {
  win=new BrowserWindow({width:+process.env.CR_W||1440,height:+process.env.CR_H||900,minWidth:900,minHeight:620,
@@ -33,8 +34,26 @@ app.whenReady().then(()=>{
    return r.canceled?[]:r.filePaths;
   }
  });
+ installer=createInstaller({
+  dataDir:path.join(app.getPath('userData'),'data'),
+  startMenu:path.join(app.getPath('appData'),'Microsoft','Windows','Start Menu','Programs'),
+  desktop:app.getPath('desktop'),home:app.getPath('home'),
+  version:app.getVersion(),packaged:app.isPackaged
+ });
+ if(SHOT&&process.env.CR_TEST_INSTALLER)installer=require(process.env.CR_TEST_INSTALLER);
  ipcMain.handle('cr:call',async(_e,method,args)=>{
   try {
+   if(method==='reveal'){const p=await host.call('filePath',args);shell.showItemInFolder(p);return {ok:true,v:true};}
+   if(method==='installStatus')return {ok:true,v:installer.status()};
+   if(method==='runPortable')return {ok:true,v:installer.dismiss()};
+   if(['installApp','launchInstalled','uninstallApp'].includes(method)) {
+    if(host.isBusy())throw new Error('Wait for the current operation to finish.');
+    if(method==='installApp')return {ok:true,v:await installer.install()};
+    if(method==='launchInstalled'){installer.launch();setTimeout(()=>app.quit(),200);return {ok:true,v:true};}
+    const answer=await dialog.showMessageBox(win,{type:'question',buttons:['Cancel','Uninstall'],defaultId:0,cancelId:0,title:'Uninstall Comic Renamer',message:'Uninstall Comic Renamer from Windows?',detail:'Your comic files and saved settings will be kept.'});
+    if(answer.response!==1)return {ok:true,v:false};
+    await installer.uninstall();setTimeout(()=>app.quit(),200);return {ok:true,v:true};
+   }
    if(method==='openHelp'){await shell.openExternal('https://comicvine.gamespot.com/api/');return {ok:true,v:true};}
    return {ok:true,v:await host.call(String(method),args)};
   }catch(e){return {ok:false,v:(e&&e.message)||String(e)};}

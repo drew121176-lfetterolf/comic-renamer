@@ -1,7 +1,7 @@
 {
   "name": "comic-renamer",
   "productName": "Comic Renamer",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Renames comic books to Series - Issue (Publisher) - Date using embedded metadata, filenames and online lookups.",
   "author": "Lawrence Fetterolf",
   "license": "UNLICENSED",
@@ -9,8 +9,8 @@
   "private": true,
   "scripts": {
     "start": "electron .",
-    "build:win": "electron-builder --win nsis portable --x64 && node scripts/collect.mjs",
-    "test": "node --test test/comic.test.js test/batch.test.js"
+    "build:win": "electron-builder --win portable --x64 && node scripts/collect.mjs",
+    "test": "node --test test/comic.test.js test/batch.test.js test/v111.test.js"
   },
   "devDependencies": {
     "electron": "^45.8.1",
@@ -33,12 +33,6 @@
     "win": {
       "target": [
         {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
           "target": "portable",
           "arch": [
             "x64"
@@ -49,22 +43,13 @@
       "legalTrademarks": "Lawrence Fetterolf",
       "signAndEditExecutable": true
     },
-    "nsis": {
-      "oneClick": false,
-      "perMachine": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "Comic Renamer",
-      "artifactName": "Comic-Renamer-Setup-${version}.exe",
-      "uninstallDisplayName": "Comic Renamer"
-    },
     "portable": {
-      "artifactName": "Comic-Renamer-${version}-portable.exe"
+      "artifactName": "Comic-Renamer-${version}.exe"
     },
     "electronLanguages": [
       "en-US"
     ],
-    "compression": "maximum"
+    "compression": "maximum",
+    "afterPack": "./scripts/after-pack.cjs"
   }
 }

@@ -1,4 +1,4 @@
-# Comic Renamer for Windows 1.1.0
+# Comic Renamer for Windows 1.1.1
 
 Renames .cbz, .cbr, .cb7, .cbt, .pdf and .epub comic books using embedded metadata, filenames and optional online lookups.
 
@@ -7,20 +7,26 @@ Default format:
     {series} - {issue} ({publisher}) - {date}
     Batman - 001 (DC Comics) - 2016-06-15.cbz
 
-## Install
-- **Comic-Renamer-Setup-1.1.0.exe**: 64-bit Windows installer.
-- **Comic-Renamer-1.1.0-portable.exe**: portable version, no installation required.
+## Install or run portable
+**Comic-Renamer-1.1.1.exe** is a single 64-bit Windows executable.
 
-The executables are not code-signed. If Windows SmartScreen appears, choose **More info**, then **Run anyway**.
+- **Run Portable** uses the app without installing it.
+- **Install to Windows** copies the app to %LocalAppData%\Programs\Comic Renamer, creates Start Menu and Desktop shortcuts, and registers an uninstaller. You can uninstall from Settings or Windows Installed apps. Uninstalling keeps your comic files and saved settings.
+
+Both choices are available from the first-run banner and Settings.
+
+The executable is not code-signed. If Windows SmartScreen appears, choose **More info**, then **Run anyway**.
 
 ## Use
 1. Choose a folder, enter a local or UNC network path (for example, the path to a shared Comics folder), add individual files, or drag files and folders into the window.
 2. Review the dry-run preview. Nothing changes until you select **Rename Selected** and confirm.
 3. Use **Edit** to search online or correct metadata. **Batch Fix Match** searches online for a series and applies the chosen publisher and/or series to all selected comics, preserving each issue number and date. With a Comic Vine API key, you can optionally re-fetch each issue's original date from the chosen series. Publisher quick-picks are also available for manual corrections.
 4. Use **Look Up Online** to fill metadata for selected comics.
-5. **Undo Last Batch** restores the previous names. Undo history persists between launches.
+5. Use **Reveal** to show a comic in File Explorer. **Undo Last Batch** restores the previous names. Undo history persists between launches.
 
 Existing files and duplicate destination names are never overwritten.
+
+**Remove Renamed**, below the preview table, removes already-renamed comics from this list only. Files stay on disk, and Undo Last Batch can still restore them.
 
 ## Metadata and settings
 Embedded ComicInfo.xml is read directly from CBZ files without external tools. CBR and CB7 files use an installed 7-Zip, UnRAR or compatible archive tool; otherwise the app falls back to the filename. CBT and EPUB metadata are also read directly.
@@ -34,6 +40,7 @@ Settings, saved metadata corrections and undo history are stored in the Windows 
     npm test
     bash test/run-e2e.sh
     bash test/run-batch-e2e.sh
+    bash test/run-dual-e2e.sh
     npm run build:win
 
 The Windows build uses the same Electron and electron-builder setup as the previous renamer apps. On Linux, Wine is used to edit the executable resources.

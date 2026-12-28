@@ -1,6 +1,7 @@
 'use strict';
 const C=window.ComicCore,H=window.ComicHost;
 let S={rows:[],settings:Object.assign({},C.DEFAULTS),root:'',canUndo:false};
+let installInfo=null,installWorking=false;
 let selected=new Set(),busy=false,filter='all',query='',modal=null,draft=null,progress=null,toastTimer;
 const $=s=>document.querySelector(s);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -48,10 +49,11 @@ function render() {
  const all=rows.length>0&&rows.every(r=>selected.has(r.id));
  $('#app').innerHTML=`
  <header>
-  <div class="brand"><img src="logo.png" alt=""><div><h1>Comic Renamer <span>v1.1.0</span></h1><p>Organize your comic library</p></div></div>
+  <div class="brand"><img src="logo.png" alt=""><div><h1>Comic Renamer <span>v1.1.1</span></h1><p>Organize your comic library</p></div></div>
   <nav><button data-a="undo" ${dis()} ${!S.canUndo?'disabled':''}>↶ Undo Last Batch</button><button data-a="settings" ${dis()}>⚙ Settings</button></nav>
  </header>
  <main>
+  ${installInfo&&installInfo.supported&&!installInfo.runningInstalled&&!installInfo.dismissed?`<section class="install-banner"><div><b>Use Comic Renamer your way</b><span>Run portable without changing anything, or install to Windows with Start Menu and Desktop shortcuts.</span></div><div class="inline"><button data-a="runPortable">Run Portable</button><button class="primary" data-a="installApp">Install to Windows</button><button class="close" data-a="runPortable" aria-label="Dismiss installation banner">×</button></div></section>`:''}
   <section class="library">
    <div class="sectionhead"><div><h2>Your library</h2><p>Open a local folder or network share, or drag comic books and folders into this window.</p></div>
     <label class="check"><input type="checkbox" id="recursive" ${S.settings.recursive?'checked':''} ${dis()}> Include subfolders</label></div>
@@ -72,7 +74,7 @@ function render() {
      <button class="${chosen.length>=2?'primary batch-fix-button':''}" data-a="batch" ${dis()} ${!chosen.length?'disabled':''}>Batch Fix Match${chosen.length?' ('+chosen.length+')':''}</button></div></div>
    <div class="tablewrap">
    ${S.rows.length?`
-    <table><colgroup><col style="width:42px"><col style="width:25%"><col style="width:28%"><col style="width:10%"><col style="width:10%"><col style="width:9%"><col style="width:12%"><col style="width:64px"></colgroup>
+    <table><colgroup><col style="width:42px"><col style="width:25%"><col style="width:28%"><col style="width:10%"><col style="width:10%"><col style="width:9%"><col style="width:12%"><col style="width:82px"></colgroup>
     <thead><tr><th><input type="checkbox" id="selectAll" aria-label="Select all visible comics" ${all?'checked':''} ${dis()}></th><th>Original Filename</th><th>Proposed New Name</th><th>Metadata Source</th><th>Publisher</th><th>Original Date</th><th>Status</th><th></th></tr></thead>
     <tbody>${rows.map(r=>`
      <tr class="${selected.has(r.id)?'selected':''}">
@@ -83,12 +85,12 @@ function render() {
       <td>${r.meta.publisher?esc(r.meta.publisher):'<span class="muted">—</span>'}</td>
       <td class="date">${r.meta.date?esc(r.meta.date):'<span class="muted">—</span>'}</td>
       <td><span class="status ${statusClass(r.status)}" title="${esc(r.detail)}"><i></i>${esc(r.status)}</span>${r.error?'<div class="error">'+esc(r.error)+'</div>':''}</td>
-      <td><button class="edit" data-a="edit" data-id="${r.id}" ${dis()}>Edit</button></td>
+      <td><div class="row-actions"><button class="edit" data-a="edit" data-id="${r.id}" ${dis()}>Edit</button><button class="edit" data-a="reveal" data-id="${r.id}" title="Show in Folder" aria-label="Show in Folder" ${dis()}>Reveal</button></div></td>
      </tr>`).join('')}</tbody></table>
      ${!rows.length?'<div class="noresults">No comics match this filter.</div>':''}`
    :`<div class="empty"><img src="logo.png" alt=""><h2>Bring your comic collection into order</h2><p>Drop .cbz, .cbr, .cb7, .cbt, .pdf or .epub files here.<br>Comic Renamer reads embedded metadata first, then the filename.</p><button class="primary" data-a="pick" ${dis()}>Choose a Comic Folder</button></div>`}
    </div>
-   <div class="tablefoot"><span>${rows.length} of ${S.rows.length} comics shown</span><div>${S.rows.length?'<button class="link" data-a="rescan" '+dis()+'>Rescan</button><button class="link" data-a="clear" '+dis()+'>Clear list</button>':''}</div></div>
+   <div class="tablefoot"><span>${rows.length} of ${S.rows.length} comics shown</span><div class="inline"><button class="edit" data-a="removeRenamed" title="Remove already-renamed comics from this list (files stay on disk)" ${dis()} ${!S.rows.some(r=>r.status==='Unchanged'||r.renamedInSession)?'disabled':''}>Remove Renamed</button>${S.rows.length?'<button class="link" data-a="rescan" '+dis()+'>Rescan</button><button class="link" data-a="clear" '+dis()+'>Clear list</button>':''}</div></div>
   </section>
  </main>
  <footer><div class="footinfo">${busy?`<span class="spinner"></span><span id="progressText">${esc(progressText())}</span>${progress&&['scan','lookup'].includes(progress.type)?'<button class="link" data-a="cancel">Cancel</button>':''}`:`<b>${chosen.length} selected</b><span class="muted">·</span><span>${renameable.length} can be renamed</span><span class="muted footnote">Existing files are never overwritten</span>`}</div>
@@ -138,6 +140,8 @@ function openSettings() {
  <label class="field"><span>Comic Vine publication date</span><select id="sDateSource"><option value="store_date" ${s.dateSource==='store_date'?'selected':''}>Store release date (fallback: cover date)</option><option value="cover_date" ${s.dateSource==='cover_date'?'selected':''}>Cover date (fallback: store release date)</option></select></label>
  <div class="infobox"><b>Free lookup without a key</b><p>Wikipedia and Open Library can fill in the publisher and available publication information. Comic Vine provides the most precise dates for individual issues.</p></div>
  <p class="hint">Your API key is stored only on this computer and is sent only to Comic Vine.</p>
+ <h3 class="spaced">Install or run portable</h3>
+ <div id="installSettings">${installSettingsHTML()}</div>
  </section>
  </div>`,
  '<button data-a="close">Cancel</button><button class="primary" data-a="saveSettings">Save Settings</button>',true);
@@ -372,6 +376,11 @@ async function handle(a,el) {
   if(v&&a!=='files')$('#folderPath').value=v.root||'';
   return;
  }
+ if(a==='removeRenamed'){
+  const v=await act('removeRenamed');
+  if(v){if(!visible().length&&S.rows.length&&filter!=='all'){filter='all';render();}toast('Removed '+v.removed+' comic'+(v.removed===1?'':'s')+' from this list. Files stay on disk.');}
+  return;
+ }
  if(a==='clear'){await act('clear',{}, {reset:true});$('#folderPath').value='';return;}
  if(a==='settings')return openSettings();
  if(a==='edit')return openEdit(el.dataset.id);
@@ -390,7 +399,7 @@ async function handle(a,el) {
    '<button data-a="close">Cancel</button><button class="primary" data-a="confirmRename">Rename Selected</button>');
   return;
  }
- if(a==='confirmRename'){const d=draft;closeModal();const v=await act('rename',d);if(v)report(v,'renamed',v.renamed);return;}
+ if(a==='confirmRename'){const d=draft;closeModal();const v=await act('rename',d);if(v){if(v.renamed>0&&filter!=='all'&&visible().length===0&&S.rows.length>0){filter='all';render();}report(v,'renamed',v.renamed);}return;}
  if(a==='undo'){const v=await act('undo');if(v)report(v,'restored',v.restored);return;}
  if(a==='resetTemplate'){$('#sTemplate').value=C.DEFAULTS.template;updateSettings();return;}
  if(a==='toggleKey'){const k=$('#sKey');k.type=k.type==='password'?'text':'password';el.textContent=k.type==='password'?'Show':'Hide';return;}
@@ -472,3 +481,40 @@ H.onProgress(p=>{progress=p;const el=$('#progressText');if(el)el.textContent=pro
  const info=$('.footinfo');if(info&&!info.querySelector('[data-a=cancel]')){const b=document.createElement('button');b.className='link';b.dataset.a='cancel';b.textContent='Cancel';info.appendChild(b);}
 });
 (async()=>{await act('state');})();
+
+function installSettingsHTML() {
+ if(!installInfo||!installInfo.supported)return '<p class="hint">Install to Windows is available in the packaged Windows app.</p>';
+ if(installInfo.runningInstalled)return `<p class="hint">Comic Renamer is installed in ${esc(installInfo.target)}.</p><button class="warn" data-a="uninstallApp">Uninstall from Windows</button>`;
+ return `<p class="hint">You are running Comic Renamer portable. Install it to ${esc(installInfo.target)} to add Start Menu and Desktop shortcuts and an uninstaller.</p><div class="inline"><button data-a="runPortable">Run Portable</button><button class="primary" data-a="installApp">${installInfo.installed?'Update Installed Copy':'Install to Windows'}</button>${installInfo.installed?'<button data-a="launchInstalled">Launch Installed Copy</button>':''}</div>`;
+}
+function refreshInstallUI() {
+ render();
+ const el=$('#installSettings');if(el)el.innerHTML=installSettingsHTML();
+}
+async function installAction(a) {
+ if(installWorking||busy)return;
+ installWorking=true;
+ try {
+  if(a==='runPortable') {
+   installInfo=await H.call('runPortable');refreshInstallUI();
+   toast('Running portable. No installation changes were made.');
+  }else if(a==='installApp') {
+   toast('Installing Comic Renamer to Windows…');
+   installInfo=await H.call('installApp');refreshInstallUI();
+   if(modal)closeModal();
+   showModal('installed','Comic Renamer is installed',installInfo.target,
+    '<p>Start Menu and Desktop shortcuts have been added. You can uninstall Comic Renamer from Settings or Windows Installed apps.</p>',
+    '<button data-a="close">Continue Portable</button><button class="primary" data-a="launchInstalled">Launch Installed Copy</button>');
+  }else if(a==='launchInstalled')await H.call('launchInstalled');
+  else if(a==='uninstallApp')await H.call('uninstallApp');
+ }catch(e){toast(e.message,true);}
+ finally{installWorking=false;}
+}
+document.addEventListener('click',async e=>{
+ const el=e.target.closest('button');if(!el||el.disabled)return;
+ const a=el.dataset.a;
+ if(['runPortable','installApp','launchInstalled','uninstallApp'].includes(a)){await installAction(a);return;}
+ if(a==='reveal'){try{await H.call('reveal',{id:+el.dataset.id});}catch(err){toast(err.message,true);}}
+});
+H.call('installStatus').then(v=>{installInfo=v;refreshInstallUI();}).catch(()=>{});
+
