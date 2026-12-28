@@ -94,3 +94,12 @@ td{padding-top:9px;padding-bottom:9px}
 .install-banner b{display:block;color:#f5cb78;font-size:13px}.install-banner span{display:block;color:#c8c2b5;font-size:12px;margin-top:2px}
 .row-actions{display:flex;flex-direction:column;gap:3px;align-items:stretch}.row-actions .edit{padding:2px 6px}
 button.warn{color:#ffb3b3;border-color:#70404a;background:#352126}
+
+.stat .stat-label{display:flex;flex-direction:column;align-items:flex-start;gap:2px;min-width:0}
+.stat .stat-label>span{display:flex;align-items:center;gap:8px}
+.stat small{font-size:11px;color:var(--muted);padding-left:15px}
+.stat.active small{color:var(--accent)}
+.selectionbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 18px;border-top:1px solid var(--line);background:#1b1e25;font-size:12px;min-height:34px;flex:none}
+.selectionbar .link{padding:3px 7px}
+.comicbookinfo,.savedpublisher,.folder{background:#203d3c;color:#8edbd2}
+@media(max-width:1150px){.tablehead{flex-wrap:wrap}.tools{flex-wrap:wrap}.stat{padding-left:10px;padding-right:10px}}

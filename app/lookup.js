@@ -5,6 +5,7 @@ const issueKey=s=>{
  const m=String(s||'').match(/^(?:annual\s*)?#?\s*(-?\d+)(?:\.(\d+))?([a-z]*)$/i);
  return m?String(Number(m[1]))+(m[2]!==undefined?'.'+m[2]:'')+(m[3]||'').toLowerCase():String(s||'').toLowerCase();
 };
+const samePub=(a,b)=>!!a&&!!b&&norm(C.normalizePublisher(a))===norm(C.normalizePublisher(b));
 function createLookup(fetchImpl=globalThis.fetch) {
  const cache=new Map();
  async function get(base,params) {
@@ -41,7 +42,24 @@ function createLookup(fetchImpl=globalThis.fetch) {
   let score=name===q?100:name.includes(q)||q.includes(name)?35:0;
   if(v.aliases&&String(v.aliases).split('\n').some(a=>norm(a)===q))score=Math.max(score,90);
   const pub=v.publisher&&v.publisher.name;
-  if(meta.publisher&&pub)score+=norm(C.normalizePublisher(pub))===norm(C.normalizePublisher(meta.publisher))?25:-40;
+  if(meta.publisher&&pub)score+=samePub(pub,meta.publisher)?25:-40;
+  if(meta.rememberedPublisher&&pub)score+=samePub(pub,meta.rememberedPublisher)?35:-35;
+  const kind=C.publisherKind(pub);
+  // Publisher and volume-size preferences break ties without making unrelated titles exact matches.
+  if(score>0) {
+   if(kind==='primary')score+=6;
+   else if(kind==='foreign'&&!samePub(pub,meta.publisher)&&!samePub(pub,meta.rememberedPublisher))score-=14;
+   else if(kind==='book')score-=8;
+   const count=Number(v.count_of_issues)||0;
+   const n=parseFloat(numericIssue(meta));
+   if(count>0) {
+    if(Number.isFinite(n)&&n>0) {
+     if(count<n)score-=count===1||count<n/2?60:40;
+     else score+=3;
+    }
+    score+=Math.min(3,Math.log10(count+1));
+   }
+  }
   const y=+String(meta.date||'').slice(0,4),start=+v.start_year||0;
   if(y&&start) {
    if(y===start)score+=issueKey(numericIssue(meta))==='1'?40:15;
@@ -50,14 +68,30 @@ function createLookup(fetchImpl=globalThis.fetch) {
   }
   return score;
  }
+ async function findVolumes(query,key) {
+  const params={limit:25,field_list:'id,name,aliases,start_year,publisher,count_of_issues'};
+  const settled=await Promise.allSettled([
+   cv('volumes',Object.assign({filter:'name:'+query},params),key),
+   cv('search',Object.assign({query,resources:'volume'},params),key)
+  ]);
+  if(settled.every(r=>r.status==='rejected'))throw settled[0].reason;
+  const merged=new Map();
+  for(const r of settled)if(r.status==='fulfilled'&&Array.isArray(r.value)) {
+   for(const v of r.value) {
+    if(!v||v.id===undefined||v.id===null)continue;
+    const id=String(v.id);
+    merged.set(id,merged.has(id)?Object.assign({},v,merged.get(id)):v);
+   }
+  }
+  return [...merged.values()];
+ }
  async function comicVine(meta,settings,queryOverride) {
   const query=queryOverride||searchSeries(meta);
   if(!query)return [];
   const key=settings.comicVineKey;
-  let volumes=await cv('search',{query,resources:'volume',limit:15,field_list:'id,name,aliases,start_year,publisher,count_of_issues'},key);
-  if(!volumes.length)volumes=await cv('volumes',{filter:'name:'+query,limit:15,field_list:'id,name,aliases,start_year,publisher,count_of_issues'},key);
+  let volumes=await findVolumes(query,key);
   volumes=volumes.slice().sort((a,b)=>scoreVolume(b,meta,query)-scoreVolume(a,meta,query));
-  const chosen=volumes.slice(0,5),num=numericIssue(meta);
+  const chosen=volumes.slice(0,10),num=numericIssue(meta);
   if(!chosen.length)return [];
   let issues=[];
   if(num) {
@@ -94,51 +128,137 @@ function createLookup(fetchImpl=globalThis.fetch) {
    .replace(/\{\{(?:plainlist|ubl|unbulleted list|flatlist)\|([\s\S]*?)\}\}/gi,(_,v)=>v.split('|')[0])
    .replace(/\{\{[^{}]*\}\}/g,'').replace(/<[^>]+>/g,'').replace(/''/g,'').replace(/^\s*\*\s*/gm,'')).trim();
  }
+ function yearOf(meta) {
+  const m=String(meta&&meta.date||'').match(/\b((?:18|19|20|21)\d{2})\b/);
+  return m?+m[1]:0;
+ }
+ function fallbackPublisherScore(pub,meta) {
+  const kind=C.publisherKind(pub);
+  let score=kind==='primary'?8:kind==='foreign'?-14:kind==='book'?-35:0;
+  if(meta.rememberedPublisher)score+=samePub(pub,meta.rememberedPublisher)?35:-35;
+  else if(meta.publisher)score+=samePub(pub,meta.publisher)?10:0;
+  return score;
+ }
+ function yearScore(y,start,end,firstIssue) {
+  if(!y||!start)return 0;
+  if(y<start-1)return -60;
+  if(end&&y>end+1)return -45;
+  if(end)return 18;
+  if(y===start)return firstIssue?20:12;
+  if(Math.abs(y-start)<=1)return 8;
+  return Math.max(-15,5-Math.floor((y-start)/3));
+ }
  async function wikipedia(meta,queryOverride) {
   const query=queryOverride||meta.series;
   const b=await get('https://en.wikipedia.org/w/api.php',{action:'query',generator:'search',gsrsearch:query+' comics',gsrlimit:5,
    prop:'revisions',rvprop:'content',rvslots:'main',rvsection:0,format:'json',redirects:1});
   const pages=Object.values((b.query&&b.query.pages)||{}).sort((a,b)=>(a.index||0)-(b.index||0));
   const out=[];
+  const y=yearOf(meta),firstIssue=!meta.issue||issueKey(meta.issue)==='1';
   for(const p of pages) {
    const text=p.revisions&&p.revisions[0]&&p.revisions[0].slots&&p.revisions[0].slots.main&&p.revisions[0].slots.main['*']||'';
    if(!/\{\{\s*infobox[^\n]*(comic|graphic novel|superhero|superhero team)/i.test(text)&&!/comic/i.test(text.slice(0,1500)))continue;
-   const field=k=>{const m=text.match(new RegExp('^\\s*\\|\\s*'+k+'\\s*=([^\\n]*)','im'));return m?wikiClean(m[1]):'';};
-   let pub=field('publisher')||field('publishers');
-   pub=pub.split(/\n|,\s*(?=[A-Z])/)[0].trim();
-   if(!pub)continue;
+   const rawField=k=>{
+    const lines=text.split(/\r?\n/);
+    const re=new RegExp('^\\s*\\|\\s*'+k+'\\s*=(.*)$','i');
+    for(let i=0;i<lines.length;i++) {
+     const m=lines[i].match(re);if(!m)continue;
+     let value=m[1];
+     for(let j=i+1;j<lines.length;j++) {
+      if(/^\s*\|/.test(lines[j])||/^\s*\}\}/.test(lines[j])||!lines[j].trim())break;
+      value+='\n'+lines[j];
+     }
+     return value;
+    }
+    return '';
+   };
+   const clean=v=>wikiClean(String(v||'')
+    .replace(/\{\{\s*(?:start date|end date|start date and age|end date and age)\s*\|([^}]*)\}\}/gi,(_,a)=>a.split('|').filter(x=>/^\d+$/.test(x.trim())).join('-'))
+    .replace(/\{\{\s*(?:plainlist|unbulleted list|flatlist|ubl|hlist)\s*\|/gi,'')
+    .replace(/\{\{[^{}]*\}\}/g,'')
+    .replace(/[ \t]*\n[ \t]*[*#]+[ \t]*/g,'\n')
+    .replace(/\|/g,'\n'));
+   const field=k=>clean(rawField(k));
+   const rawPub=rawField('publisher')||rawField('publishers');
+   if(!rawPub)continue;
+   const publishers=clean(rawPub).split(/\n|;\s*|,\s*(?=[A-Z])/).map(x=>x.trim()).filter(Boolean);
+   if(!publishers.length)continue;
    const title=(field('title')||p.title.replace(/\s*\((?:comics?|comic book|comic strip|graphic novel|manga)\)\s*$/i,'')).trim();
    const start=field('date')||field('publish_date')||field('published')||field('debut');
-   const ym=start.match(/\b(18|19|20|21)\d{2}\b/);
+   const years=start.match(/\b(?:18|19|20|21)\d{2}\b/g)||[];
+   const titleYears=String(p.title||'').match(/\(([^)]*)\)\s*$/);
+   const disambiguation=titleYears?(titleYears[1].match(/\b(?:18|19|20|21)\d{2}\b/g)||[]):[];
+   const ym=years.length?[years[0]]:disambiguation.length?[disambiguation[0]]:null;
+   const seriesStart=ym?+ym[0]:0;
+   const ongoing=/present|current|ongoing|now/i.test(start);
+   const seriesEnd=!ongoing&&years.length>1?+years[years.length-1]:0;
    const exact=norm(title)===norm(query)||norm(p.title.replace(/\s*\([^)]*\)\s*$/,''))===norm(query);
    let date=meta.date||'';
    // Series start dates describe the series, not every individual issue.
-   if(!date&&(!meta.issue||issueKey(meta.issue)==='1')&&ym) {
+   if(!date&&firstIssue&&ym) {
     date=ym[0];
     const months=['january','february','march','april','may','june','july','august','september','october','november','december'];
     const mm=start.match(new RegExp('\\b('+months.join('|')+')\\s+(?:(\\d{1,2}),?\\s+)?(\\d{4})','i'));
     if(mm)date=C.date(mm[3],months.indexOf(mm[1].toLowerCase())+1,mm[2]);
    }
-   out.push({source:'Wikipedia',seriesOnly:true,score:exact?100:40,label:p.title,
-    meta:{series:queryOverride||meta.series||title,issue:meta.issue||'',volume:meta.volume||'',publisher:C.normalizePublisher(pub),date,title:meta.title||''}});
+   const candidates=[];
+   for(let i=0;i<publishers.length;i++) {
+    const entry=publishers[i];
+    const entryYears=entry.match(/\b(?:18|19|20|21)\d{2}\b/g)||[];
+    const pub=entry.replace(/\s*\([^)]*(?:18|19|20|21)\d{2}[^)]*\)\s*/g,' ').replace(/\s+/g,' ').trim();
+    if(!pub)continue;
+    let ps=seriesStart,pe=seriesEnd;
+    if(entryYears.length) {
+     ps=+entryYears[0];
+     pe=entryYears.length>1?+entryYears[entryYears.length-1]:0;
+     if(!pe&&!/present|current|ongoing/i.test(entry)&&i+1<publishers.length) {
+      const next=publishers[i+1].match(/\b(?:18|19|20|21)\d{2}\b/);
+      if(next)pe=+next[0];
+     }
+    }
+    let score=(exact?100:40)+fallbackPublisherScore(pub,meta);
+    if(y)score+=yearScore(y,ps,pe,firstIssue);
+    if(i>0&&!y&&!meta.rememberedPublisher)score-=i;
+    if(!exact)score=Math.min(score,89);
+    candidates.push({source:'Wikipedia',seriesOnly:true,score,label:p.title,
+     meta:{series:queryOverride||meta.series||title,issue:meta.issue||'',volume:meta.volume||'',publisher:C.normalizePublisher(pub),date,title:meta.title||''}});
+   }
+   candidates.sort((a,b)=>b.score-a.score);
+   // Preserve the original single result when there is no year or saved publisher.
+   if(y||meta.rememberedPublisher)out.push(...candidates);
+   else if(candidates.length)out.push(candidates[0]);
   }
-  return out;
+  return out.sort((a,b)=>b.score-a.score);
  }
  async function openLibrary(meta,queryOverride) {
   const query=queryOverride||meta.series;
-  const b=await get('https://openlibrary.org/search.json',{title:query,limit:10,fields:'key,title,publisher,first_publish_year,subject'});
+  const b=await get('https://openlibrary.org/search.json',{title:query,limit:10,fields:'key,title,publisher,first_publish_year,publish_year,subject'});
   const out=[];
+  const y=yearOf(meta),firstIssue=!meta.issue||issueKey(meta.issue)==='1';
   for(const d of b.docs||[]) {
    const subjects=(d.subject||[]).join(' ');
    const pubs=d.publisher||[];
    const known=pubs.map(p=>C.publisher(p)).find(Boolean);
    if(!known&&!/comic|graphic novel|manga|superhero/i.test(subjects))continue;
-   const pub=known||pubs[0]||'';
+   const rank=p=>fallbackPublisherScore(p,meta)+(C.publisher(p)?4:0);
+   const ranked=pubs.filter(Boolean).map((p,i)=>({p,i})).sort((a,b)=>rank(b.p)-rank(a.p)||a.i-b.i);
+   const pub=ranked.length?ranked[0].p:'';
    if(!pub)continue;
    const exact=norm(d.title)===norm(query);
-   out.push({source:'OpenLibrary',seriesOnly:true,score:exact?90:35,label:d.title+(d.first_publish_year?' ('+d.first_publish_year+')':''),
+   let score=(exact?90:35)+fallbackPublisherScore(pub,meta);
+   if(y) {
+    const first=+d.first_publish_year||0;
+    const published=(Array.isArray(d.publish_year)?d.publish_year:[]).map(Number);
+    let adjustment=yearScore(y,first,0,firstIssue);
+    if(published.includes(y)&&(!first||y>=first-1))adjustment=Math.max(adjustment,first===y?12:10);
+    else if(published.some(v=>Math.abs(v-y)<=1)&&(!first||y>=first-1))adjustment=Math.max(adjustment,4);
+    score+=adjustment;
+   }
+   if(/comic|graphic novel|manga|superhero/i.test(subjects))score+=2;
+   if(!exact)score=Math.min(score,89);
+   out.push({source:'OpenLibrary',seriesOnly:true,score,label:d.title+(d.first_publish_year?' ('+d.first_publish_year+')':''),
     meta:{series:queryOverride||meta.series||d.title,issue:meta.issue||'',volume:meta.volume||'',publisher:C.normalizePublisher(pub),
-     date:meta.date||((!meta.issue||issueKey(meta.issue)==='1')&&d.first_publish_year?String(d.first_publish_year):''),title:meta.title||''}});
+     date:meta.date||(firstIssue&&d.first_publish_year?String(d.first_publish_year):''),title:meta.title||''}});
   }
   return out.sort((a,b)=>b.score-a.score);
  }
@@ -181,9 +301,7 @@ function createLookup(fetchImpl=globalThis.fetch) {
   const errors=[];let results=[];
   if(settings.comicVineKey) {
    try {
-    const params={limit:20,field_list:'id,name,aliases,start_year,publisher,count_of_issues'};
-    let volumes=await cv('search',Object.assign({query,resources:'volume'},params),settings.comicVineKey);
-    if(!volumes.length)volumes=await cv('volumes',Object.assign({filter:'name:'+query},params),settings.comicVineKey);
+    const volumes=await findVolumes(query,settings.comicVineKey);
     // Do not favor the existing publisher: the user may be correcting a wrong one.
     const meta={series:query};
     results=volumes.slice().sort((a,b)=>scoreVolume(b,meta,query)-scoreVolume(a,meta,query)).slice(0,12).map(v=>({

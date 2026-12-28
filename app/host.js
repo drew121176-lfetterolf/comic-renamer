@@ -77,6 +77,66 @@ function createHost(opts) {
  const load=(name,def)=>{try{return JSON.parse(fs.readFileSync(path.join(dir,name),'utf8'));}catch(e){if(e.code==='ENOENT')return def;throw new Error('Cannot read '+name+': '+e.message);}};
  const save=(name,data)=>{const p=path.join(dir,name);fs.writeFileSync(p+'.tmp',JSON.stringify(data,null,2),{mode:0o600});fs.renameSync(p+'.tmp',p);};
  let settings=Object.assign({},C.DEFAULTS,load('settings.json',{}));
+ let publisherMemory=Object.assign(Object.create(null),load('publisher-memory.json',{}));
+ function savedPublisher(series) {
+  const k=C.seriesKey(series);
+  const v=k&&Object.prototype.hasOwnProperty.call(publisherMemory,k)?publisherMemory[k]:null;
+  return v&&typeof v.publisher==='string'&&v.publisher?v:null;
+ }
+ function savePublishers(entries) {
+  const next=Object.assign(Object.create(null),publisherMemory);
+  let changed=false;
+  for(const e of entries) {
+   const publisher=C.normalizePublisher(e.publisher),series=String(e.series||'').trim(),k=C.seriesKey(series);
+   if(!k||!publisher)continue;
+   next[k]={publisher,series,updatedAt:new Date().toISOString()};changed=true;
+  }
+  if(changed){save('publisher-memory.json',next);publisherMemory=next;}
+ }
+ function folderPublisher(file) {
+  const parent=path.dirname(file),grandparent=path.dirname(parent);
+  for(const dir of [parent,grandparent]) {
+   const pub=C.publisher(path.basename(dir));
+   if(pub)return pub;
+  }
+  return '';
+ }
+ function localMetadata(file,embedded) {
+  const parsed=C.parseFilename(path.basename(file));
+  const meta=Object.assign({},parsed,embedded.meta);
+  // Keep a more precise filename date when embedded metadata only has the same year/month.
+  if(embedded.meta.date&&parsed.date&&parsed.date.length>embedded.meta.date.length&&parsed.date.startsWith(embedded.meta.date))meta.date=parsed.date;
+  const out={meta,source:embedded.source||'Filename'};
+  const xmlPublisher=embedded.source==='ComicInfo.xml'&&!!embedded.meta.publisher;
+  out.xmlPublisher=xmlPublisher;
+  const saved=savedPublisher(meta.series)||savedPublisher(parsed.series);
+  if(!xmlPublisher&&saved) {
+   meta.publisher=saved.publisher;
+   out.source='Saved Publisher';
+   out.publisherSource='Saved Publisher';
+  } else if(!meta.publisher) {
+   const hint=folderPublisher(file);
+   if(hint){meta.publisher=hint;out.source='Folder';out.publisherSource='Folder';}
+  }
+  return out;
+ }
+ function propagatePublishers(entries,excludeIds) {
+  const excluded=new Set(excludeIds.map(Number));
+  const keys=new Set(entries.filter(e=>e.publisher).map(e=>C.seriesKey(e.series)).filter(Boolean));
+  for(const r of rows) {
+   if(excluded.has(r.id)||r.manual||r.xmlPublisher)continue;
+   const k=C.seriesKey(r.meta.series);
+   if(!keys.has(k))continue;
+   const saved=savedPublisher(r.meta.series);
+   if(saved&&(!r.meta.publisher||['Folder','Saved Publisher'].includes(r.publisherSource))) {
+    r.meta.publisher=saved.publisher;r.source='Saved Publisher';r.publisherSource='Saved Publisher';
+   }
+  }
+ }
+ function recordPublishers(entries,ids) {
+  savePublishers(entries);
+  propagatePublishers(entries,ids);
+ }
  let remembered=load('metadata.json',{});
  let history=load('undo.json',[]);
  let rows=[],nextId=1,root='',lastPaths=[],busy=false,cancel=false;
@@ -122,7 +182,7 @@ function createHost(opts) {
      if(r.error)r.detail=r.error;
      delete r.k;
    }
-   return {rows:result,settings:Object.assign({},settings),root,canUndo:history.some(b=>b.items.length),undoCount:history.length};
+   return {rows:result,settings:Object.assign({},settings),publisherMemoryCount:Object.keys(publisherMemory).length,root,canUndo:history.some(b=>b.items.length),undoCount:history.length};
  }
  function remember(r) {
    if(r.source==='Manual'||r.manual)remembered[key(r.path)]={meta:r.meta,source:r.source};
@@ -162,12 +222,10 @@ function createHost(opts) {
      if(cancel)break;
      const p=files[i];if(existing.has(key(p)))continue;
      progress({type:'scan',current:i+1,total:files.length,name:path.basename(p)});
-     const parsed=C.parseFilename(path.basename(p));
      const embedded=await extract(p,opts.archiveOptions||{});
-     const meta=Object.assign({},parsed,embedded.meta);
-     // Keep a more precise filename date when embedded metadata only has the same year/month.
-     if(embedded.meta.date&&parsed.date&&parsed.date.length>embedded.meta.date.length&&parsed.date.startsWith(embedded.meta.date))meta.date=parsed.date;
-     const r={id:nextId++,path:p,meta,source:embedded.source||'Filename',warning:embedded.warning||'',selected:true};
+     const local=localMetadata(p,embedded);
+     const r={id:nextId++,path:p,meta:local.meta,source:local.source,warning:embedded.warning||'',selected:true,xmlPublisher:local.xmlPublisher};
+     if(local.publisherSource)r.publisherSource=local.publisherSource;
      if(remembered[key(p)]){r.meta=Object.assign({},remembered[key(p)].meta);r.source=remembered[key(p)].source;r.manual=true;}
      rows.push(r);
    }
@@ -182,13 +240,19 @@ function createHost(opts) {
      if(cancel)break;
      const r=targets[i];
      progress({type:'lookup',current:i+1,total:targets.length,name:path.basename(r.path)});
-     const res=await lookup.search(r.meta,settings);
+     const saved=savedPublisher(r.meta.series);
+     const input=Object.assign({},r.meta);
+     if(saved&&!r.xmlPublisher)input.rememberedPublisher=saved.publisher;
+     const res=await lookup.search(input,settings);
      res.errors.forEach(e=>errors.add(e));
      const best=res.results.find(c=>c.score>=90);
      if(best) {
        const merged=mergeOnline(r.meta,r.source,best);
+       if(saved&&!r.xmlPublisher)merged.publisher=saved.publisher;
+       else if(r.source==='ComicBookInfo'&&r.meta.publisher)merged.publisher=r.meta.publisher;
        if(JSON.stringify(merged)!==JSON.stringify(r.meta)||r.source!=='ComicInfo.xml') {
          r.meta=merged;r.source=best.source;r.manual=false;delete remembered[key(r.path)];
+         if(saved&&!r.xmlPublisher)r.publisherSource='Saved Publisher';
        }
        matched++;
      }
@@ -226,12 +290,26 @@ function createHost(opts) {
    },
    saveSettings(a){const s=validateSettings(a);save('settings.json',s);settings=s;return view();},
    async testKey(a){const k=String(a.key||'').trim();if(!k)throw new Error('Enter a Comic Vine API key first.');return lookup.testKey(k);},
-   async search(a){const r=getRow(a.id);const meta=Object.assign({},r.meta,a.meta||{});return lookup.search(meta,settings,a.query?String(a.query).trim():undefined);},
+   async search(a){
+     const r=getRow(a.id);const meta=Object.assign({},r.meta,a.meta||{});
+     const query=a.query?String(a.query).trim():undefined;
+     const saved=savedPublisher(query||meta.series);
+     if(saved&&!r.xmlPublisher)meta.rememberedPublisher=saved.publisher;
+     return lookup.search(meta,settings,query);
+   },
    lookup(a){return doLookup(a.ids||rows.map(r=>r.id));},
    edit(a) {
      const r=getRow(a.id),meta=cleanMeta(a.meta);
+     const originalSeries=r.meta.series;
      r.meta=meta;r.source=a.source==='ComicVine'?'ComicVine':['Wikipedia','OpenLibrary','Metron'].includes(a.source)?a.source:'Manual';
-     r.manual=true;r.error='';remember(r);persistMemory();return view();
+     r.manual=true;r.error='';delete r.publisherSource;remember(r);persistMemory();
+     if(meta.publisher) {
+       const entries=[];
+       if(originalSeries&&C.seriesKey(originalSeries)!==C.seriesKey(meta.series))entries.push({series:originalSeries,publisher:meta.publisher});
+       entries.push({series:meta.series,publisher:meta.publisher});
+       recordPublishers(entries,[r.id]);
+     }
+     return view();
    },
    batch(a) {
      const ids=(a.ids||[]).map(Number);if(!ids.length)throw new Error('Select at least one file.');
@@ -241,8 +319,17 @@ function createHost(opts) {
      if('series'in changes&&!changes.series)throw new Error('Series cannot be empty.');
      if('date'in changes&&!C.validInputDate(changes.date))throw new Error('Enter a valid publication date.');
      if('publisher'in changes)changes.publisher=C.normalizePublisher(changes.publisher);
-     for(const id of ids){const r=getRow(id);Object.assign(r.meta,changes);r.source='Manual';r.manual=true;r.error='';remember(r);}
-     persistMemory();return view();
+     const entries=[];
+     for(const id of ids){
+       const r=getRow(id),originalSeries=r.meta.series;
+       Object.assign(r.meta,changes);r.source='Manual';r.manual=true;r.error='';remember(r);
+       if(changes.publisher) {
+         delete r.publisherSource;
+         if(originalSeries&&C.seriesKey(originalSeries)!==C.seriesKey(r.meta.series))entries.push({series:originalSeries,publisher:changes.publisher});
+         entries.push({series:r.meta.series,publisher:changes.publisher});
+       }
+     }
+     persistMemory();recordPublishers(entries,ids);return view();
    },
    async batchSearch(a) {
      const ids=(a.ids||[]).map(Number);if(!ids.length)throw new Error('Select at least one file.');
@@ -269,7 +356,9 @@ function createHost(opts) {
      let fetched={dates:{},missing:[]};
      if(a.refetchDates)fetched=await lookup.volumeDates(a.volumeId,items,settings);
      const allowed=['ComicVine','Wikipedia','OpenLibrary','Metron','Manual'];
+     const entries=[];
      for(const r of items) {
+       const originalSeries=r.meta.series;
        const sources=[];
        for(const f of Object.keys(changes)) {
          const src=a.sources&&a.sources[f];
@@ -281,14 +370,37 @@ function createHost(opts) {
          r.source=sources.find(src=>src!=='Manual')||'Manual';
          r.manual=true;r.error='';remember(r);
        }
+       if(changes.publisher) {
+         delete r.publisherSource;
+         if(originalSeries&&C.seriesKey(originalSeries)!==C.seriesKey(r.meta.series))entries.push({series:originalSeries,publisher:changes.publisher});
+         entries.push({series:r.meta.series,publisher:changes.publisher});
+       }
      }
-     persistMemory();
+     persistMemory();recordPublishers(entries,ids);
      return Object.assign(view(),{updated:items.length,datesUpdated:Object.keys(fetched.dates).length,datesMissing:fetched.missing.length});
    },
    reset(a) {
      // Resetting removes the saved override; the next rescan reloads the file.
      const r=getRow(a.id);delete remembered[key(r.path)];persistMemory();
-     return extract(r.path,opts.archiveOptions||{}).then(e=>{r.meta=Object.assign(C.parseFilename(path.basename(r.path)),e.meta);r.source=e.source||'Filename';r.manual=false;r.error='';return view();});
+     return extract(r.path,opts.archiveOptions||{}).then(e=>{
+       const local=localMetadata(r.path,e);
+       r.meta=local.meta;r.source=local.source;r.manual=false;r.error='';r.xmlPublisher=local.xmlPublisher;
+       if(local.publisherSource)r.publisherSource=local.publisherSource;else delete r.publisherSource;
+       return view();
+     });
+   },
+   async clearPublisherMemory() {
+     save('publisher-memory.json',{});
+     publisherMemory=Object.create(null);
+     for(const r of rows) {
+       if(r.manual||r.publisherSource!=='Saved Publisher')continue;
+       const e=await extract(r.path,opts.archiveOptions||{});
+       const local=localMetadata(r.path,e);
+       r.meta.publisher=local.meta.publisher||'';
+       if(r.source==='Saved Publisher')r.source=local.source;
+       if(local.publisherSource)r.publisherSource=local.publisherSource;else delete r.publisherSource;
+     }
+     return view();
    },
    rename(a) {
      const ids=new Set((a.ids||[]).map(Number)),batch={time:new Date().toISOString(),items:[]},errors=[];

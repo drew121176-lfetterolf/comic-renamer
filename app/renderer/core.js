@@ -22,7 +22,27 @@ const ALIASES = {
  'top cow':'Top Cow','top cow productions':'Top Cow','z2 comics':'Z2 Comics',
  'first second':'First Second','skybound':'Skybound','ablaze':'Ablaze','ablaze comics':'Ablaze',
  'ec comics':'EC Comics','dell comics':'Dell Comics','gold key comics':'Gold Key Comics',
- 'yen press':'Yen Press','seven seas entertainment':'Seven Seas Entertainment','tokyopop':'Tokyopop'
+ 'yen press':'Yen Press','seven seas entertainment':'Seven Seas Entertainment','tokyopop':'Tokyopop',
+ 'aftershock comics':'AfterShock Comics','zenescope':'Zenescope Entertainment','zenescope entertainment':'Zenescope Entertainment',
+ 'aspen':'Aspen Comics','aspen comics':'Aspen Comics','aspen mlt':'Aspen Comics','aspen mlt inc':'Aspen Comics',
+ 'icon':'Icon Comics','icon comics':'Icon Comics','max comics':'MAX Comics','marvel max':'MAX Comics',
+ 'malibu':'Malibu Comics','malibu comics':'Malibu Comics','skybound entertainment':'Skybound','skybound comics':'Skybound',
+ 'wildstorm productions':'WildStorm','dc vertigo':'Vertigo','boom! studios':'BOOM! Studios',
+ 'archie comic publications':'Archie Comics','avatar':'Avatar Press','avatar press':'Avatar Press',
+ 'ahoy':'AHOY Comics','ahoy comics':'AHOY Comics','black mask':'Black Mask Studios','black mask studios':'Black Mask Studios',
+ 'comixology':'comiXology','charlton':'Charlton Comics','charlton comics':'Charlton Comics',
+ 'fawcett':'Fawcett Comics','fawcett comics':'Fawcett Comics','harvey comics':'Harvey Comics',
+ 'mirage':'Mirage Studios','mirage studios':'Mirage Studios','archie horizon':'Archie Comics',
+ 'epic comics':'Epic Comics','atlas comics':'Atlas Comics','timeless comics':'Timeless Comics',
+ 'drawn and quarterly':'Drawn & Quarterly','drawn & quarterly':'Drawn & Quarterly',
+ 'seven seas':'Seven Seas Entertainment','viz':'VIZ Media','shonen jump':'Shonen Jump',
+ 'urban comics':'Urban Comics','editorial televisa':'Editorial Televisa','planeta deagostini':'Planeta DeAgostini',
+ 'planeta cómic':'Planeta Cómic','planeta comic':'Planeta Cómic','ecc ediciones':'ECC Ediciones',
+ 'norma editorial':'Norma Editorial','carlsen':'Carlsen','editora abril':'Editora Abril',
+ 'marvel uk':'Marvel UK','dc comics inc':'DC Comics','marvel worldwide':'Marvel Comics',
+ 'dstlry':'Dstlry','magnetic press':'Magnetic Press','heavy metal':'Heavy Metal','heavy metal magazine':'Heavy Metal',
+ 'archie comics publications':'Archie Comics','crossgen':'CrossGen','crossgen comics':'CrossGen',
+ 'acclaim':'Acclaim Comics','acclaim comics':'Acclaim Comics','milestone':'Milestone Comics','milestone comics':'Milestone Comics'
 };
 const EXT = /\.(cbz|cbr|cb7|cbt|pdf|epub)$/i;
 const DEFAULTS = {
@@ -250,6 +270,54 @@ function parseFilename(filename) {
  out.series=titleCase(out.series.replace(/(?:\s*[-–—]\s*)+$/,'').replace(/^(?:\s*[-–—]\s*)+/,'').trim());
  return out;
 }
-const api={PUBLISHERS,EXT,DEFAULTS,FIELDS,publisher,normalizePublisher,date,normalizeDate,validInputDate,decode,parseComicInfo,formatIssue,sanitize,render,parseFilename};
+
+const PRIMARY_PUBLISHERS=new Set([
+ 'DC Comics','Marvel Comics','Image Comics','Dark Horse Comics','IDW Publishing','BOOM! Studios','Dynamite','Valiant',
+ 'Oni Press','Titan Comics','Skybound','Archie Comics','AfterShock Comics','Vault Comics','Aspen Comics',
+ 'Zenescope Entertainment','Top Cow','WildStorm','Vertigo','Icon Comics','MAX Comics','Malibu Comics','DC Black Label',
+ 'Mad Cave Studios','Fantagraphics','Ablaze','EC Comics','Dell Comics','Gold Key Comics','VIZ Media','Kodansha',
+ 'Humanoids','Z2 Comics','First Second','Yen Press','Seven Seas Entertainment','Tokyopop','Avatar Press','AHOY Comics',
+ 'Black Mask Studios','comixology','Charlton Comics','Fawcett Comics','Harvey Comics','Mirage Studios','Epic Comics',
+ 'Atlas Comics','Drawn & Quarterly','Dstlry','Magnetic Press','Heavy Metal','CrossGen','Acclaim Comics','Milestone Comics','Marvel UK'
+].map(x=>x.toLowerCase()));
+function plain(s){return String(s||'').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9\u0080-\uffff]+/g,' ').trim();}
+function seriesKey(s){return String(s||'').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/&/g,' and ').replace(/[^\p{L}\p{N}]/gu,'');}
+function publisherKind(s) {
+ const raw=String(s||'').trim();if(!raw)return '';
+ const k=plain(raw);
+ if(/\b(panini|televisa|urban comics|planeta|editora abril|carlsen|ecc ediciones|norma editorial|salvat|hachette|rw lion|lion comics|star comics|egmont|glenat|panini comics|editorial vid|grupo editorial vid|ediciones zinco|forum|manga line|comic house|dargaud|kana|pika|ivrea|ovnipress|mythos|editora mythos|deagostini|de agostini|condor verlag|ehapa|splittermond|saldapress|bao publishing|kurokawa|soleil)\b/.test(k)) {
+   // Hachette is also a general book publisher; classify it as a reprint/book publisher.
+   if(/\bhachette\b/.test(k))return 'foreign';
+   return 'foreign';
+ }
+ const canonical=normalizePublisher(raw);
+ if(PRIMARY_PUBLISHERS.has(canonical.toLowerCase()))return 'primary';
+ if(/^(max|icon comics|marvel comics|dc comics|image comics|dark horse|idw|boom studios|dynamite entertainment|valiant comics|skybound|top cow productions|aspen mlt)\b/.test(k)) {
+   if(k==='max'||k.startsWith('max comics')||k!=='max'&&!k.startsWith('max'))return 'primary';
+ }
+ if(/^(dc|marvel|image|dark horse|idw|boom|dynamite|valiant|oni press|titan comics|skybound|archie|aftershock|vault comics|aspen|zenescope|top cow|wildstorm|vertigo|icon comics|malibu comics)\b/.test(k))return 'primary';
+ if(/\b(scholastic|penguin|random house|harpercollins|harper collins|simon schuster|simon and schuster|macmillan|hachette|abrams|titan books|del rey|bantam|tor books|pocket books|ballantine|vintage|knopf|doubleday|little brown|bloomsbury|oxford university press|create ?space|createspace|lulu|book club|time life|reader s digest|library binding|turtleback|perfection learning|gallimard|fabbri)\b/.test(k))return 'book';
+ return '';
+}
+function tabRows(rows,filter) {
+ return rows.filter(r=>!filter||filter==='all'||(filter==='missing'?String(r.status||'').startsWith('Missing'):String(r.status||'').toLowerCase()===filter));
+}
+function visibleRows(rows,filter,query) {
+ const q=String(query||'').toLowerCase();
+ return tabRows(rows,filter).filter(r=>!q||[r.name,r.proposed,r.meta&&r.meta.publisher,r.meta&&r.meta.series].join(' ').toLowerCase().includes(q));
+}
+function selectedRows(rows,selected,filter,query='') {
+ return visibleRows(rows,filter,query).filter(r=>selected.has(r.id));
+}
+function setSelection(rows,selected,filter,query,value,id) {
+ const scope=visibleRows(rows,filter,query);
+ for(const r of scope) {
+   if(id!==undefined&&id!==null&&Number(r.id)!==Number(id))continue;
+   if(value)selected.add(r.id);else selected.delete(r.id);
+ }
+ return selected;
+}
+
+const api={PUBLISHERS,EXT,DEFAULTS,FIELDS,publisher,normalizePublisher,publisherKind,seriesKey,tabRows,visibleRows,selectedRows,setSelection,date,normalizeDate,validInputDate,decode,parseComicInfo,formatIssue,sanitize,render,parseFilename};
 if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.ComicCore=api;
 })(typeof globalThis!=='undefined'?globalThis:this);

@@ -9,6 +9,32 @@ function decodeXml(b) {
  if(b[0]===0xfe&&b[1]===0xff){const c=Buffer.from(b.subarray(2));c.swap16();return c.toString('utf16le');}
  return b.toString('utf8').replace(/^\uFEFF/,'');
 }
+function parseComicBookInfo(comment) {
+ try {
+  const text=String(comment||'').replace(/^\uFEFF/,'').replace(/\0+$/,'').trim();
+  if(!text)return {};
+  let data;
+  try{data=JSON.parse(text);}catch(e){
+   const a=text.indexOf('{'),b=text.lastIndexOf('}');
+   if(a<0||b<=a)return {};
+   data=JSON.parse(text.slice(a,b+1));
+  }
+  if(!data||typeof data!=='object'||Array.isArray(data))return {};
+  const nested=Object.keys(data).find(k=>/^ComicBookInfo(?:\/|$)/i.test(k));
+  const info=nested?data[nested]:data;
+  if(!info||typeof info!=='object'||Array.isArray(info))return {};
+  const out={};
+  const str=v=>(typeof v==='string'||typeof v==='number')?String(v).trim():'';
+  for(const [k,f] of Object.entries({series:'series',issue:'issue',publisher:'publisher',title:'title',volume:'volume'})) {
+   const v=str(info[k]);if(v)out[f]=v;
+  }
+  if(!out.issue&&str(info.number))out.issue=str(info.number);
+  if(out.publisher)out.publisher=C.normalizePublisher(out.publisher);
+  const d=C.date(info.publicationYear,info.publicationMonth,info.publicationDay);
+  if(d)out.date=d;
+  return out;
+ }catch(e){return {};}
+}
 function readZip(file) {
  const fd=fs.openSync(file,'r');
  try {
@@ -75,6 +101,11 @@ function readZip(file) {
   }
   const info=entries.filter(x=>isInfo(x.name)).sort((a,b)=>a.name.split('/').length-b.name.split('/').length)[0];
   if(info)return {xml:get(info.name)};
+  if(/\.cbz$/i.test(file)) {
+   const comment=tail.subarray(e+22,e+22+tail.readUInt16LE(e+20)).toString('utf8');
+   const comicBookInfo=parseComicBookInfo(comment);
+   if(Object.keys(comicBookInfo).length)return {comicBookInfo};
+  }
   if(/\.epub$/i.test(file)) {
    const container=get('META-INF/container.xml');
    const m=container&&container.match(/<rootfile\b[^>]*\bfull-path\s*=\s*["']([^"']+)["']/i);
@@ -168,8 +199,9 @@ async function extract(file,opts={}) {
   else if(/\.cbt$/i.test(file))result=readTar(file);
   else if(/\.(cbr|cb7)$/i.test(file))result=await external(file,opts.commands||tools());
   if(result&&result.xml){const meta=C.parseComicInfo(result.xml);if(Object.keys(meta).length)return {meta,source:'ComicInfo.xml'};}
+  if(result&&result.comicBookInfo&&Object.keys(result.comicBookInfo).length)return {meta:result.comicBookInfo,source:'ComicBookInfo'};
   if(result&&result.epub&&Object.keys(result.epub).length)return {meta:result.epub,source:'EPUB'};
   return {meta:{},source:''};
  }catch(e){return {meta:{},source:'',warning:'Could not read embedded metadata; using filename. '+e.message};}
 }
-module.exports={extract,readZip};
+module.exports={extract,readZip,parseComicBookInfo};

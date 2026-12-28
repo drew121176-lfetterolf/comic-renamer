@@ -27,14 +27,16 @@ async function act(method,args={},opts={}) {
  }catch(e){toast(e.message.replace(/^Error invoking remote method.*?: /,''),true);return null;}
  finally{busy=false;progress=null;render();}
 }
-function visible() {
- return S.rows.filter(r=>(filter==='all'||(filter==='missing'?r.status.startsWith('Missing'):r.status.toLowerCase()===filter))&&
- (!query||[r.name,r.proposed,r.meta.publisher,r.meta.series].join(' ').toLowerCase().includes(query.toLowerCase())));
-}
+const TAB_LABELS={all:'All comics',ready:'Ready to rename',missing:'Missing metadata',conflict:'Conflicts',unchanged:'Unchanged'};
+function visible(){return C.visibleRows(S.rows,filter,query);}
+function activeSelection(){return C.selectedRows(S.rows,selected,filter,query);}
 const dis=()=>busy?'disabled':'';
 function parentLabel(p){const parts=p.split(/[\\/]/);return parts.length>1?parts[parts.length-2]:'';}
 function statusClass(s){return s==='Ready'?'green':s==='Conflict'?'red':s.startsWith('Missing')?'amber':'neutral';}
-function stat(f,label,n,color){return `<button class="stat ${filter===f?'active':''}" data-filter="${f}"><span><i class="${color}"></i>${label}</span><b>${n}</b></button>`;}
+function stat(f,label,n,color){
+ const count=C.tabRows(S.rows,f).filter(r=>selected.has(r.id)).length;
+ return `<button class="stat ${filter===f?'active':''}" data-filter="${f}" role="tab" aria-selected="${filter===f}"><span class="stat-label"><span><i class="${color}"></i>${label}</span>${S.rows.length?`<small>${count} selected</small>`:''}</span><b>${n}</b></button>`;
+}
 function progressText(){return progress?(progress.type==='scan'?'Reading ':'Looking up ')+progress.current+' / '+progress.total+' — '+progress.name:'Working…';}
 function render() {
  const active=document.activeElement&&document.activeElement.id;
@@ -45,11 +47,12 @@ function render() {
  const missing=S.rows.filter(r=>r.status.startsWith('Missing')).length;
  const conflicts=S.rows.filter(r=>r.status==='Conflict').length;
  const unchanged=S.rows.filter(r=>r.status==='Unchanged').length;
- const chosen=S.rows.filter(r=>selected.has(r.id)),renameable=chosen.filter(r=>r.canRename);
+ const chosen=activeSelection(),renameable=chosen.filter(r=>r.canRename);
  const all=rows.length>0&&rows.every(r=>selected.has(r.id));
+ const scopeLabel=TAB_LABELS[filter]||'All comics';
  $('#app').innerHTML=`
  <header>
-  <div class="brand"><img src="logo.png" alt=""><div><h1>Comic Renamer <span>v1.1.1</span></h1><p>Organize your comic library</p></div></div>
+  <div class="brand"><img src="logo.png" alt=""><div><h1>Comic Renamer <span>v1.1.2</span></h1><p>Organize your comic library</p></div></div>
   <nav><button data-a="undo" ${dis()} ${!S.canUndo?'disabled':''}>↶ Undo Last Batch</button><button data-a="settings" ${dis()}>⚙ Settings</button></nav>
  </header>
  <main>
@@ -60,7 +63,7 @@ function render() {
    <div class="folderbar"><div class="pathinput"><span>▤</span><input id="folderPath" type="text" value="${esc(S.root||pathValue||'')}" placeholder="C:\Comics or \\server\share\Comics" aria-label="Folder path" ${dis()}></div>
     <button data-a="scanPath" ${dis()}>Scan Path</button><button class="primary" data-a="pick" ${dis()}>Choose Folder</button><button data-a="files" ${dis()}>Add Files</button></div>
   </section>
-  <section class="stats">
+  <section class="stats" role="tablist" aria-label="Comic status">
    ${stat('all','All comics',S.rows.length,'neutral')}
    ${stat('ready','Ready to rename',ready,'green')}
    ${stat('missing','Missing metadata',missing,'amber')}
@@ -70,12 +73,13 @@ function render() {
   <section class="previewcard">
    <div class="tablehead"><div><h2>Rename preview <span class="dry">DRY RUN</span></h2><p>Files stay untouched until you choose Rename Selected.</p></div>
     <div class="tools"><input id="search" type="search" placeholder="Filter comics…" value="${esc(query)}" aria-label="Filter comics">
-     <button data-a="lookup" ${dis()} ${!chosen.length?'disabled':''}>Look Up Online</button>
+     <button data-a="lookup" ${dis()} ${!chosen.length?'disabled':''}>Look Up Online${chosen.length?' ('+chosen.length+')':''}</button>
      <button class="${chosen.length>=2?'primary batch-fix-button':''}" data-a="batch" ${dis()} ${!chosen.length?'disabled':''}>Batch Fix Match${chosen.length?' ('+chosen.length+')':''}</button></div></div>
+   ${S.rows.length?`<div class="selectionbar"><span id="selectionScope"><b>${chosen.length} selected</b> in ${esc(scopeLabel)}${query?' matching “'+esc(query)+'”':''}<span class="muted"> — ${filter==='all'?'Selection and actions cover all comics.':'Selection and actions affect only this tab.'}</span></span><div class="inline"><button class="link" data-a="selectScope" ${dis()} ${!rows.length||all?'disabled':''}>Select All</button><button class="link" data-a="deselectScope" ${dis()} ${!chosen.length?'disabled':''}>Deselect All</button></div></div>`:''}
    <div class="tablewrap">
    ${S.rows.length?`
     <table><colgroup><col style="width:42px"><col style="width:25%"><col style="width:28%"><col style="width:10%"><col style="width:10%"><col style="width:9%"><col style="width:12%"><col style="width:82px"></colgroup>
-    <thead><tr><th><input type="checkbox" id="selectAll" aria-label="Select all visible comics" ${all?'checked':''} ${dis()}></th><th>Original Filename</th><th>Proposed New Name</th><th>Metadata Source</th><th>Publisher</th><th>Original Date</th><th>Status</th><th></th></tr></thead>
+    <thead><tr><th><input type="checkbox" id="selectAll" aria-label="Select all visible comics" title="Select or deselect comics in ${esc(scopeLabel)}" ${all?'checked':''} ${dis()}></th><th>Original Filename</th><th>Proposed New Name</th><th>Metadata Source</th><th>Publisher</th><th>Original Date</th><th>Status</th><th></th></tr></thead>
     <tbody>${rows.map(r=>`
      <tr class="${selected.has(r.id)?'selected':''}">
       <td><input type="checkbox" data-select="${r.id}" aria-label="Select ${esc(r.name)}" ${selected.has(r.id)?'checked':''} ${dis()}></td>
@@ -93,9 +97,10 @@ function render() {
    <div class="tablefoot"><span>${rows.length} of ${S.rows.length} comics shown</span><div class="inline"><button class="edit" data-a="removeRenamed" title="Remove already-renamed comics from this list (files stay on disk)" ${dis()} ${!S.rows.some(r=>r.status==='Unchanged'||r.renamedInSession)?'disabled':''}>Remove Renamed</button>${S.rows.length?'<button class="link" data-a="rescan" '+dis()+'>Rescan</button><button class="link" data-a="clear" '+dis()+'>Clear list</button>':''}</div></div>
   </section>
  </main>
- <footer><div class="footinfo">${busy?`<span class="spinner"></span><span id="progressText">${esc(progressText())}</span>${progress&&['scan','lookup'].includes(progress.type)?'<button class="link" data-a="cancel">Cancel</button>':''}`:`<b>${chosen.length} selected</b><span class="muted">·</span><span>${renameable.length} can be renamed</span><span class="muted footnote">Existing files are never overwritten</span>`}</div>
+ <footer><div class="footinfo">${busy?`<span class="spinner"></span><span id="progressText">${esc(progressText())}</span>${progress&&['scan','lookup'].includes(progress.type)?'<button class="link" data-a="cancel">Cancel</button>':''}`:`<b>${chosen.length} selected</b><span class="muted">${filter==='all'?'across all comics':'in '+esc(scopeLabel)}</span><span class="muted">·</span><span>${renameable.length} can be renamed</span><span class="muted footnote">Existing files are never overwritten</span>`}</div>
  <div class="footactions"><span class="template"><span class="muted">Format</span> ${esc(S.settings.template)}</span><button class="primary big" data-a="rename" ${dis()} ${!renameable.length?'disabled':''}>Rename Selected (${renameable.length})</button></div></footer>
 `;
+ const header=$('#selectAll');if(header)header.indeterminate=chosen.length>0&&!all;
 }
 
 
@@ -112,6 +117,10 @@ function field(id,label,value,placeholder='',extra='') {
  return `<label class="field"><span>${label}</span><input id="${id}" type="text" value="${esc(value)}" placeholder="${esc(placeholder)}" ${extra}></label>`;
 }
 function publisherChips(){return `<div class="chips publishers">${C.PUBLISHERS.map(p=>`<button type="button" class="chip" data-pub="${esc(p)}">${esc(p)}</button>`).join('')}</div>`;}
+function publisherMemoryHTML() {
+ const n=S.publisherMemoryCount||0;
+ return `<div class="inline between"><p class="hint" style="margin:0">${n?n+' series '+(n===1?'has':'have')+' a saved publisher.':'Publishers you save in Edit or Batch Fix Match are remembered for future scans.'}</p><button data-a="clearPublisherMemory" ${!n||busy?'disabled':''}>Clear saved publisher memory</button></div>`;
+}
 function openSettings() {
  draft={settings:Object.assign({},S.settings)};
  const s=draft.settings;
@@ -140,6 +149,8 @@ function openSettings() {
  <label class="field"><span>Comic Vine publication date</span><select id="sDateSource"><option value="store_date" ${s.dateSource==='store_date'?'selected':''}>Store release date (fallback: cover date)</option><option value="cover_date" ${s.dateSource==='cover_date'?'selected':''}>Cover date (fallback: store release date)</option></select></label>
  <div class="infobox"><b>Free lookup without a key</b><p>Wikipedia and Open Library can fill in the publisher and available publication information. Comic Vine provides the most precise dates for individual issues.</p></div>
  <p class="hint">Your API key is stored only on this computer and is sent only to Comic Vine.</p>
+ <h3 class="spaced">Saved publishers</h3>
+ <div id="publisherMemory">${publisherMemoryHTML()}</div>
  <h3 class="spaced">Install or run portable</h3>
  <div id="installSettings">${installSettingsHTML()}</div>
  </section>
@@ -175,7 +186,7 @@ function openEdit(id) {
  ${field('e_title','Story title',m.title,'Optional')}
  </div>
  <div class="live"><div class="eyebrow">FILENAME PREVIEW</div><div id="editPreview"></div></div>
- ${selected.size>0&&[...selected].some(x=>x!==r.id)?`<div class="applybatch"><b>Also apply to other selected comics</b><div class="inline"><label class="check"><input type="checkbox" id="applySeries"> Series</label><label class="check"><input type="checkbox" id="applyPublisher"> Publisher</label><span class="muted">${selected.size} selected comics</span></div></div>`:''}
+ ${activeSelection().some(x=>x.id!==r.id)?`<div class="applybatch"><b>Also apply to other selected comics</b><div class="inline"><label class="check"><input type="checkbox" id="applySeries"> Series</label><label class="check"><input type="checkbox" id="applyPublisher"> Publisher</label><span class="muted">${activeSelection().length} selected comics</span></div></div>`:''}
  `,
  '<button class="link left" data-a="resetMeta">Reset to File Metadata</button><button data-a="close">Cancel</button><button class="primary" data-a="saveEdit">Save Metadata</button>',true);
  updateEdit();
@@ -197,7 +208,7 @@ async function searchMatch() {
  }catch(e){if(draft===d)box.textContent=e.message;}
 }
 function openBatch() {
- const rows=S.rows.filter(r=>selected.has(r.id));if(!rows.length)return;
+ const rows=activeSelection();if(!rows.length)return;
  const ids=rows.map(r=>r.id);
  const series=[...new Set(rows.map(r=>r.meta.series||''))];
  const common=series.every(x=>x.toLowerCase()===series[0].toLowerCase())?series[0]:'';
@@ -356,7 +367,7 @@ async function saveEdit() {
  const changes={};
  if($('#applySeries')&&$('#applySeries').checked)changes.series=d.meta.series;
  if($('#applyPublisher')&&$('#applyPublisher').checked)changes.publisher=d.meta.publisher;
- const ids=[...selected].filter(id=>id!==d.id);
+ const ids=activeSelection().map(r=>r.id).filter(id=>id!==d.id);
  const v=await act('edit',{id:d.id,meta:d.meta,source:d.source});
  if(!v)return;
  if(ids.length&&Object.keys(changes).length){if(!await act('batch',{ids,changes}))return;}
@@ -382,16 +393,23 @@ async function handle(a,el) {
   return;
  }
  if(a==='clear'){await act('clear',{}, {reset:true});$('#folderPath').value='';return;}
+ if(a==='selectScope'||a==='deselectScope'){C.setSelection(S.rows,selected,filter,query,a==='selectScope');render();return;}
+ if(a==='clearPublisherMemory'){
+  const v=await act('clearPublisherMemory');
+  if(v){const box=$('#publisherMemory');if(box)box.innerHTML=publisherMemoryHTML();toast('Saved publisher memory cleared.');}
+  return;
+ }
  if(a==='settings')return openSettings();
  if(a==='edit')return openEdit(el.dataset.id);
  if(a==='batch')return openBatch();
  if(a==='lookup') {
-  const v=await act('lookup',{ids:[...selected]});
+  const ids=activeSelection().map(r=>r.id);if(!ids.length)return;
+  const v=await act('lookup',{ids});
   if(v)toast('Matched '+v.matched+' comic(s).'+(v.lookupErrors.length?' '+v.lookupErrors.join(' '):''),!!v.lookupErrors.length&&!v.matched);
   return;
  }
  if(a==='rename') {
-  const rows=S.rows.filter(r=>selected.has(r.id)&&r.canRename);
+  const rows=activeSelection().filter(r=>r.canRename);
   if(!rows.length)return;
   draft={ids:rows.map(r=>r.id),expected:Object.fromEntries(rows.map(r=>[r.id,r.proposed]))};
   showModal('rename','Rename '+rows.length+' comic'+(rows.length===1?'':'s')+'?','Review the changes below. You can undo this batch afterward.',
@@ -453,8 +471,8 @@ document.addEventListener('change',async e=>{
    if(t.id==='bRefetch'&&t.checked){await fetchBatchDates();}
    updateBatch();return;
  }
- if(t.dataset.select){const id=+t.dataset.select;if(t.checked)selected.add(id);else selected.delete(id);render();}
- else if(t.id==='selectAll'){for(const r of visible()){if(t.checked)selected.add(r.id);else selected.delete(r.id);}render();}
+ if(t.dataset.select){C.setSelection(S.rows,selected,filter,query,t.checked,+t.dataset.select);render();}
+ else if(t.id==='selectAll'){C.setSelection(S.rows,selected,filter,query,t.checked);render();}
  else if(t.id==='recursive'){
   const v=await act('saveSettings',{recursive:t.checked});
   if(v&&(S.rows.length||S.root))await act('scan',{});
