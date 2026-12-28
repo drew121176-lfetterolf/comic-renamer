@@ -175,11 +175,70 @@ function createLookup(fetchImpl=globalThis.fetch) {
   const f=await fallback(meta,queryOverride);
   return {results:f.results,errors:errors.concat(f.errors)};
  }
+ async function batchSearch(query,settings) {
+  query=String(query||'').trim();
+  if(!query)return {results:[],errors:['Enter a series name to search.']};
+  const errors=[];let results=[];
+  if(settings.comicVineKey) {
+   try {
+    const params={limit:20,field_list:'id,name,aliases,start_year,publisher,count_of_issues'};
+    let volumes=await cv('search',Object.assign({query,resources:'volume'},params),settings.comicVineKey);
+    if(!volumes.length)volumes=await cv('volumes',Object.assign({filter:'name:'+query},params),settings.comicVineKey);
+    // Do not favor the existing publisher: the user may be correcting a wrong one.
+    const meta={series:query};
+    results=volumes.slice().sort((a,b)=>scoreVolume(b,meta,query)-scoreVolume(a,meta,query)).slice(0,12).map(v=>({
+     source:'ComicVine',id:v.id,volumeId:v.id,seriesOnly:true,score:scoreVolume(v,meta,query),
+     label:v.name+(v.start_year?' ('+v.start_year+')':''),
+     meta:{series:v.name,publisher:C.normalizePublisher(v.publisher&&v.publisher.name),date:'',issue:'',volume:'',title:''}
+    }));
+    if(!results.length)errors.push('No Comic Vine series found; showing free fallback results.');
+   }catch(e){errors.push(e.message);}
+  }
+  if(!results.length) {
+   const f=await fallback({series:query},query);
+   errors.push(...f.errors);
+   const words=query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(w=>w.length>1);
+   const relevant=f.results.filter(r=>r.score>=90||words.some(w=>String(r.label).toLowerCase().includes(w)));
+   results=(relevant.length?relevant:f.results).map(r=>{
+    let series=r.meta.series;
+    if(r.source==='Wikipedia'||r.source==='OpenLibrary') {
+     series=String(r.label||series).replace(/\s+\(\d{4}\)$/,'').replace(/\s+\((?:comics?|comic book|comic strip|graphic novel|manga|\d{4} comics?)\)\s*$/i,'').trim();
+    }
+    return Object.assign({},r,{meta:Object.assign({},r.meta,{series})});
+   });
+  }
+  return {results,errors};
+ }
+ async function volumeDates(volumeId,items,settings) {
+  if(!settings.comicVineKey)throw new Error('Enter a Comic Vine API key in Settings to re-fetch issue dates.');
+  if(!/^\d+$/.test(String(volumeId||'')))throw new Error('Choose a Comic Vine series to re-fetch issue dates.');
+  const wanted=new Set(items.map(r=>issueKey(numericIssue(r.meta))).filter(Boolean));
+  const found=new Map();
+  for(let offset=0;wanted.size;offset+=100) {
+   const issues=await cv('issues',{filter:'volume:'+volumeId,limit:100,offset,
+    field_list:'id,name,issue_number,cover_date,store_date,volume'},settings.comicVineKey);
+   for(const i of issues) {
+    if(i.volume&&String(i.volume.id)!==String(volumeId))continue;
+    const k=issueKey(i.issue_number);
+    if(!wanted.has(k))continue;
+    const cover=C.normalizeDate(i.cover_date),store=C.normalizeDate(i.store_date);
+    const d=settings.dateSource==='cover_date'?(cover||store):(store||cover);
+    if(d&&!found.has(k))found.set(k,d);
+   }
+   if(issues.length<100||[...wanted].every(k=>found.has(k)))break;
+  }
+  const dates={},missing=[];
+  for(const r of items) {
+   const d=found.get(issueKey(numericIssue(r.meta)));
+   if(d)dates[r.id]=d;else missing.push(r.id);
+  }
+  return {dates,missing};
+ }
  async function testKey(key) {
   await cv('volumes',{limit:1,field_list:'id,name'},key);
   return true;
  }
- return {search,testKey};
+ return {search,testKey,batchSearch,volumeDates};
 }
 function mergeOnline(meta,source,candidate) {
  const out=Object.assign({},meta);

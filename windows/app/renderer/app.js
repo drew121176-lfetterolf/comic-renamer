@@ -48,7 +48,7 @@ function render() {
  const all=rows.length>0&&rows.every(r=>selected.has(r.id));
  $('#app').innerHTML=`
  <header>
-  <div class="brand"><img src="logo.png" alt=""><div><h1>Comic Renamer <span>v1.0.0</span></h1><p>Organize your comic library</p></div></div>
+  <div class="brand"><img src="logo.png" alt=""><div><h1>Comic Renamer <span>v1.1.0</span></h1><p>Organize your comic library</p></div></div>
   <nav><button data-a="undo" ${dis()} ${!S.canUndo?'disabled':''}>↶ Undo Last Batch</button><button data-a="settings" ${dis()}>⚙ Settings</button></nav>
  </header>
  <main>
@@ -69,7 +69,7 @@ function render() {
    <div class="tablehead"><div><h2>Rename preview <span class="dry">DRY RUN</span></h2><p>Files stay untouched until you choose Rename Selected.</p></div>
     <div class="tools"><input id="search" type="search" placeholder="Filter comics…" value="${esc(query)}" aria-label="Filter comics">
      <button data-a="lookup" ${dis()} ${!chosen.length?'disabled':''}>Look Up Online</button>
-     <button data-a="batch" ${dis()} ${!chosen.length?'disabled':''}>Batch Edit</button></div></div>
+     <button class="${chosen.length>=2?'primary batch-fix-button':''}" data-a="batch" ${dis()} ${!chosen.length?'disabled':''}>Batch Fix Match${chosen.length?' ('+chosen.length+')':''}</button></div></div>
    <div class="tablewrap">
    ${S.rows.length?`
     <table><colgroup><col style="width:42px"><col style="width:25%"><col style="width:28%"><col style="width:10%"><col style="width:10%"><col style="width:9%"><col style="width:12%"><col style="width:64px"></colgroup>
@@ -104,7 +104,7 @@ function showModal(type,title,subtitle,body,foot,wide=false) {
  <div class="dialoghead"><div><h2>${esc(title)}</h2><p title="${esc(subtitle)}">${esc(subtitle)}</p></div><button class="close" data-a="close" aria-label="Close">×</button></div>
  <div class="dialogbody">${body}</div><div class="dialogfoot"><div id="modalError" class="error"></div>${foot}</div></div>`;
 }
-function closeModal(){if(busy)return;modal=null;draft=null;$('#modal').className='hidden';$('#modal').innerHTML='';}
+function closeModal(){if(busy||(modal==='batch'&&draft&&draft.working))return;modal=null;draft=null;$('#modal').className='hidden';$('#modal').innerHTML='';}
 function modalError(e){const el=$('#modalError');if(el)el.textContent=e.message||String(e);else toast(String(e),true);}
 function field(id,label,value,placeholder='',extra='') {
  return `<label class="field"><span>${label}</span><input id="${id}" type="text" value="${esc(value)}" placeholder="${esc(placeholder)}" ${extra}></label>`;
@@ -193,17 +193,153 @@ async function searchMatch() {
  }catch(e){if(draft===d)box.textContent=e.message;}
 }
 function openBatch() {
- const ids=[...selected];if(!ids.length)return;
- draft={ids};
- showModal('batch','Batch Edit Metadata','Apply shared metadata to '+ids.length+' selected comic'+(ids.length===1?'':'s')+'. Each issue keeps its own number.',`
- <div class="batchfield"><label class="check"><input type="checkbox" id="bUse_series"> Series</label><input id="b_series" type="text" placeholder="Series name"></div>
- <div class="batchfield"><label class="check"><input type="checkbox" id="bUse_publisher"> Publisher</label><input id="b_publisher" type="text" placeholder="Publisher"></div>
- ${publisherChips()}
- <div class="batchfield"><label class="check"><input type="checkbox" id="bUse_volume"> Volume</label><input id="b_volume" type="text" placeholder="Volume"></div>
- <div class="batchfield"><label class="check"><input type="checkbox" id="bUse_date"> Publication date</label><input id="b_date" type="text" placeholder="YYYY-MM-DD, YYYY-MM or YYYY"></div>
- <p class="hint">Only checked fields will be changed. No files are renamed until you confirm the preview.</p>
- `,'<button data-a="close">Cancel</button><button class="primary" data-a="saveBatch">Apply to Selected</button>');
+ const rows=S.rows.filter(r=>selected.has(r.id));if(!rows.length)return;
+ const ids=rows.map(r=>r.id);
+ const series=[...new Set(rows.map(r=>r.meta.series||''))];
+ const common=series.every(x=>x.toLowerCase()===series[0].toLowerCase())?series[0]:'';
+ const pubs=[...new Set(rows.map(r=>r.meta.publisher||''))];
+ const commonPub=pubs.length===1?pubs[0]:'';
+ const groups=new Map();
+ for(const r of rows){const k=(r.meta.series||'Unknown series')+' — '+(r.meta.publisher||'Unknown publisher');groups.set(k,(groups.get(k)||0)+1);}
+ const summary=[...groups].slice(0,4).map(([k,n])=>`<span class="detected">${esc(k)} <b>×${n}</b></span>`).join('')+(groups.size>4?`<span class="detected">+${groups.size-4} more</span>`:'');
+ draft={ids,results:[],chosen:null,source:'Manual',sources:{publisher:'Manual',series:'Manual'},dates:null,datesVolume:null,working:false};
+ showModal('batch','Batch Fix Match','Fixing '+ids.length+' selected comic'+(ids.length===1?'':'s')+'. Each comic keeps its own issue number and date unless you choose otherwise.',`
+ <div class="searchline"><input id="bQuery" type="text" value="${esc(common)}" aria-label="Search series online" placeholder="Search for the correct comic series"><button class="primary" data-a="batchSearch">Search Online</button></div>
+ <div id="batchResults" class="batch-results"><span class="muted">${S.settings.comicVineKey?'Search Comic Vine, with Wikipedia and Open Library as fallback.':'Search Wikipedia and Open Library — no API key needed.'}</span></div>
+ <div class="detected-row"><span class="eyebrow">CURRENTLY DETECTED</span>${summary}</div>
+ <div class="batch-fix-grid">
+  <section>
+   <label class="check batch-option"><input type="checkbox" id="bUse_publisher" checked> Apply Publisher</label>
+   <input id="b_publisher" type="text" aria-label="Publisher" value="${esc(commonPub)}" placeholder="Choose or enter a publisher">
+   <div class="batch-chips">${publisherChips()}</div>
+   <label class="check batch-option"><input type="checkbox" id="bUse_series"> Apply Series</label>
+   <input id="b_series" type="text" aria-label="Series" value="${esc(common)}" placeholder="Choose or enter a series">
+   ${S.settings.comicVineKey?`<label class="check batch-option batch-refetch"><input type="checkbox" id="bRefetch" disabled> Re-fetch original issue dates from Comic Vine</label><div id="bDateInfo" class="hint">Choose a Comic Vine result to enable date lookup.</div>`:''}
+   <details class="batch-more"><summary>Other manual changes</summary>
+    <div class="batchfield"><label class="check"><input type="checkbox" id="bUse_volume"> Volume</label><input id="b_volume" type="text" placeholder="Volume"></div>
+    <div class="batchfield"><label class="check"><input type="checkbox" id="bUse_date"> Publication date</label><input id="b_date" type="text" placeholder="YYYY-MM-DD, YYYY-MM or YYYY"></div>
+   </details>
+  </section>
+  <section class="batch-preview"><div class="eyebrow">LIVE FILENAME PREVIEW</div><div id="batchPreview"></div></section>
+ </div>
+ <p class="hint">Only checked fields will change. Files are not renamed until you choose Rename Selected.</p>
+ `,`<button data-a="close">Cancel</button><button class="primary" data-a="saveBatch">Apply to ${ids.length} Selected</button>`,true);
+ $('#modal .dialog').classList.add('batch-dialog');
+ updateBatch();
 }
+function batchOptions() {
+ const changes={},sources={};
+ for(const f of ['series','publisher','volume','date'])if($('#bUse_'+f).checked) {
+  changes[f]=$('#b_'+f).value.trim();
+  sources[f]=draft.sources[f]||'Manual';
+ }
+ const refetch=!!($('#bRefetch')&&$('#bRefetch').checked);
+ return {ids:draft.ids,changes,sources,refetchDates:refetch,volumeId:draft.chosen&&draft.chosen.source==='ComicVine'?draft.chosen.volumeId:null};
+}
+function updateBatch() {
+ if(modal!=='batch'||!draft)return;
+ const o=batchOptions();
+ const rows=S.rows.filter(r=>draft.ids.includes(r.id));
+ const proposed=new Map();
+ for(const r of S.rows) {
+  let m=r.meta;
+  if(draft.ids.includes(r.id)) {
+   m=Object.assign({},r.meta,o.changes);
+   if(o.refetchDates&&draft.dates&&draft.dates.dates[r.id])m.date=draft.dates.dates[r.id];
+  }
+  const ext=r.name.slice(r.name.lastIndexOf('.'));
+  proposed.set(r.id,{meta:m,name:C.render(m,S.settings,ext)});
+ }
+ const dir=p=>p.slice(0,Math.max(p.lastIndexOf('/'),p.lastIndexOf('\\'))).toLowerCase();
+ const counts=new Map();
+ for(const r of S.rows){const k=dir(r.path)+'/'+proposed.get(r.id).name.toLowerCase();counts.set(k,(counts.get(k)||0)+1);}
+ let conflicts=0;
+ const previews=rows.map(r=>{
+  const p=proposed.get(r.id),k=dir(r.path)+'/'+p.name.toLowerCase();
+  let conflict=counts.get(k)>1||S.rows.some(x=>x.id!==r.id&&dir(x.path)===dir(r.path)&&x.name.toLowerCase()===p.name.toLowerCase());
+  if(!conflict&&r.status==='Conflict'&&p.name.toLowerCase()===r.proposed.toLowerCase()&&r.detail==='A file with this name already exists.')conflict=true;
+  if(conflict)conflicts++;
+  const status=conflict?'Conflict':p.name===r.name?'Unchanged':!p.meta.publisher&&!p.meta.date?'Missing Publisher & Date':!p.meta.publisher?'Missing Publisher':!p.meta.date?'Missing Date':'Ready';
+  return {r,p,status};
+ });
+ $('#batchPreview').innerHTML=previews.slice(0,5).map(({r,p,status})=>`<div class="batch-preview-item"><div class="muted">${esc(r.name)}</div><div class="proposed">${esc(p.name)}</div><div class="batch-preview-meta"><span>${esc(p.meta.publisher||'Unknown publisher')}</span><span class="status ${statusClass(status)}"><i></i>${esc(status)}</span></div></div>`).join('')+
+  `<div class="hint">Showing ${Math.min(5,rows.length)} of ${rows.length} selected comics.${conflicts?' '+conflicts+' potential conflict'+(conflicts===1?'':'s')+'.':''}</div>`;
+ document.querySelectorAll('#modal [data-pub]').forEach(b=>b.classList.toggle('active-pub',$('#bUse_publisher').checked&&b.dataset.pub===C.normalizePublisher($('#b_publisher').value)));
+}
+function setBatchWorking(on) {
+ if(modal!=='batch'||!draft)return;
+ draft.working=on;
+ document.querySelectorAll('#modal button, #modal input').forEach(el=>{
+  if(on){el.dataset.wasDisabled=el.disabled?'1':'0';el.disabled=true;}
+  else {el.disabled=el.dataset.wasDisabled==='1';delete el.dataset.wasDisabled;}
+ });
+}
+async function searchBatch() {
+ if(modal!=='batch'||draft.working)return;
+ const d=draft,q=$('#bQuery').value.trim();
+ if(!q)return modalError('Enter a series name to search.');
+ modalError('');
+ $('#batchResults').innerHTML='<span class="muted">Searching online…</span>';
+ setBatchWorking(true);
+ try {
+  const res=await H.call('batchSearch',{ids:d.ids,query:q});
+  if(draft!==d)return;
+  d.results=res.results;
+  $('#batchResults').innerHTML=(res.results.length?res.results.map((r,i)=>`<button class="match ${d.chosen===r?'chosen':''}" data-batch-match="${i}"><span><b>${esc(r.label)}</b><small>${esc(r.meta.publisher||'Unknown publisher')}</small></span><span class="badge ${slug(r.source)}">${esc(r.source)}</span></button>`).join(''):'<span class="muted">No matches found. Try another search or choose a publisher below.</span>')+
+   (res.errors&&res.errors.length?'<div class="hint">'+esc(res.errors.join(' '))+'</div>':'');
+ }catch(e){if(draft===d)$('#batchResults').textContent=e.message;}
+ finally{if(draft===d)setBatchWorking(false);}
+}
+async function fetchBatchDates() {
+ const d=draft;
+ if(!d.chosen||d.chosen.source!=='ComicVine')return false;
+ if(d.dates&&d.datesVolume===d.chosen.volumeId)return true;
+ $('#bDateInfo').textContent='Fetching each issue’s original publication date…';
+ setBatchWorking(true);
+ try {
+  const res=await H.call('batchDates',{ids:d.ids,volumeId:d.chosen.volumeId});
+  if(draft!==d)return false;
+  d.dates=res;d.datesVolume=d.chosen.volumeId;
+  $('#bDateInfo').textContent='Found dates for '+Object.keys(res.dates).length+' of '+d.ids.length+' comics.'+(res.missing.length?' Missing dates will keep their current values.':'');
+  return true;
+ }catch(e){
+  if(draft===d){$('#bRefetch').checked=false;$('#bDateInfo').textContent='Could not fetch dates. Current dates are unchanged.';modalError(e);}
+  return false;
+ }finally{if(draft===d){setBatchWorking(false);updateBatch();}}
+}
+function chooseBatchMatch(i) {
+ const r=draft.results[i];if(!r)return;
+ draft.chosen=r;draft.dates=null;draft.datesVolume=null;draft.source=r.source;
+ $('#b_publisher').value=r.meta.publisher||'';
+ $('#b_series').value=r.meta.series||'';
+ $('#bUse_publisher').checked=true;
+ $('#bUse_series').checked=true;
+ draft.sources={publisher:r.source,series:r.source};
+ if($('#bRefetch')) {
+  $('#bRefetch').disabled=r.source!=='ComicVine';
+  $('#bRefetch').checked=false;
+  $('#bDateInfo').textContent=r.source==='ComicVine'?'Each issue will get its own date from the chosen Comic Vine series.':'Choose a Comic Vine result to enable date lookup.';
+ }
+ document.querySelectorAll('[data-batch-match]').forEach(b=>b.classList.toggle('chosen',+b.dataset.batchMatch===i));
+ modalError('');updateBatch();
+}
+async function saveBatch() {
+ if(draft.working)return;
+ const d=draft,o=batchOptions();
+ if(!Object.keys(o.changes).length&&!o.refetchDates)return modalError('Choose at least one field to apply.');
+ if('series'in o.changes&&!o.changes.series)return modalError('Series cannot be empty.');
+ if('publisher'in o.changes&&!o.changes.publisher)return modalError('Enter or choose a publisher, or uncheck Apply Publisher.');
+ if('date'in o.changes&&!C.validInputDate(o.changes.date))return modalError('Enter a valid publication date.');
+ if(o.refetchDates&&'date'in o.changes)return modalError('Choose either a manual publication date or Comic Vine issue dates.');
+ modalError('');
+ setBatchWorking(true);
+ let v;
+ try{v=await H.call('batchFix',o);}
+ catch(e){if(draft===d){setBatchWorking(false);modalError(e);}return;}
+ setBatchWorking(false);accept(v);render();closeModal();
+ toast('Updated '+v.updated+' selected comic'+(v.updated===1?'':'s')+'.'+(o.refetchDates?' Re-fetched '+v.datesUpdated+' issue date(s).':'')+(v.datesMissing?' '+v.datesMissing+' kept their existing date.':''));
+}
+
 function report(v,verb,count) {
  if(!v)return;
  if(v.errors&&v.errors.length)toast(count+' '+verb+'. '+v.errors.length+' skipped: '+v.errors.map(e=>e.name+' — '+e.error).join('; '),true);
@@ -274,14 +410,8 @@ async function handle(a,el) {
  if(a==='searchMatch')return searchMatch();
  if(a==='saveEdit')return saveEdit();
  if(a==='resetMeta'){const id=draft.id;const v=await act('reset',{id});if(v)closeModal();return;}
- if(a==='saveBatch'){
-  const changes={};
-  for(const f of ['series','publisher','volume','date'])if($('#bUse_'+f).checked)changes[f]=$('#b_'+f).value;
-  if(!Object.keys(changes).length)return modalError('Choose at least one field to apply.');
-  if('series'in changes&&!changes.series.trim())return modalError('Series cannot be empty.');
-  if('date'in changes&&!C.validInputDate(changes.date.trim()))return modalError('Enter a valid publication date.');
-  const v=await act('batch',{ids:draft.ids,changes});if(v){closeModal();toast('Updated '+Object.keys(changes).length+' field(s) across the selected comics.');}
- }
+ if(a==='saveBatch')return saveBatch();
+ if(a==='batchSearch')return searchBatch();
 }
 document.addEventListener('click',async e=>{
  const el=e.target.closest('button');if(!el||el.disabled)return;
@@ -289,9 +419,10 @@ document.addEventListener('click',async e=>{
  if(el.dataset.token){const t=$('#sTemplate'),start=t.selectionStart,end=t.selectionEnd;t.setRangeText('{'+el.dataset.token+'}',start,end,'end');t.focus();updateSettings();return;}
  if(el.dataset.pub){
   if(modal==='edit'){$('#e_publisher').value=el.dataset.pub;draft.source='Manual';updateEdit();}
-  if(modal==='batch'){$('#b_publisher').value=el.dataset.pub;$('#bUse_publisher').checked=true;}
+  if(modal==='batch'){$('#b_publisher').value=el.dataset.pub;$('#bUse_publisher').checked=true;draft.sources.publisher='Manual';updateBatch();}
   return;
  }
+ if(el.dataset.batchMatch!==undefined){chooseBatchMatch(+el.dataset.batchMatch);return;}
  if(el.dataset.match!==undefined){
   const r=draft.results[+el.dataset.match];
   draft.meta=Object.assign({},draft.meta,r.meta);draft.source=r.source;
@@ -305,10 +436,14 @@ document.addEventListener('input',e=>{
  if(e.target.id==='search'){query=e.target.value;render();return;}
  if(modal==='settings'&&e.target.closest('#modal'))updateSettings();
  if(modal==='edit'&&e.target.id.startsWith('e_')){draft.source='Manual';updateEdit();}
- if(modal==='batch'&&e.target.id.startsWith('b_'))$('#bUse_'+e.target.id.slice(2)).checked=true;
+ if(modal==='batch'&&e.target.id.startsWith('b_')){const f=e.target.id.slice(2);$('#bUse_'+f).checked=true;draft.sources[f]='Manual';updateBatch();}
 });
 document.addEventListener('change',async e=>{
  const t=e.target;
+ if(modal==='batch'&&t.closest('#modal')) {
+   if(t.id==='bRefetch'&&t.checked){await fetchBatchDates();}
+   updateBatch();return;
+ }
  if(t.dataset.select){const id=+t.dataset.select;if(t.checked)selected.add(id);else selected.delete(id);render();}
  else if(t.id==='selectAll'){for(const r of visible()){if(t.checked)selected.add(r.id);else selected.delete(r.id);}render();}
  else if(t.id==='recursive'){
@@ -319,6 +454,7 @@ document.addEventListener('change',async e=>{
 document.addEventListener('keydown',e=>{
  if(e.key==='Escape'&&modal){closeModal();return;}
  if(e.key==='Enter'&&e.target.id==='folderPath'){e.preventDefault();handle('scanPath');}
+ if(e.key==='Enter'&&e.target.id==='bQuery'){e.preventDefault();searchBatch();}
  if(e.key==='Enter'&&e.target.id==='eQuery'){e.preventDefault();searchMatch();}
  if(e.key==='F5'){e.preventDefault();if(!busy&&!modal&&(S.rows.length||S.root))act('scan',{});}
 });
