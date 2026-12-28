@@ -180,7 +180,7 @@ details.settings-sub summary{cursor:pointer;font-size:12.5px;color:var(--muted);
 /* v1.1.5 Conflict selection, batch actions, and long-title wrapping */
 main,.previewcard,.library{min-width:0;max-width:100%}
 .tablewrap.conflicts-wrap{overflow-x:hidden;overflow-y:auto;width:100%;min-width:0}
-.conflicts-view{width:100%;max-width:100%;min-width:0;overflow-x:hidden}
+.conflicts-view{width:100%;max-width:100%;min-width:0;overflow-x:clip}
 .conflicts-view *,.conflicts-view *::before,.conflicts-view *::after{box-sizing:border-box}
 .conflicts-toolbar{width:100%;min-width:0}
 .conflicts-batch-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-left:auto}
@@ -204,3 +204,15 @@ main,.previewcard,.library{min-width:0;max-width:100%}
 .conflict-metrics span,.conflict-tag,.conflict-badge{max-width:100%;overflow-wrap:anywhere}
 .conflict-thumb img{pointer-events:none}
 #toast{overflow-wrap:anywhere}
+
+/* v1.1.6 Preserve scrolling and pin the Conflicts batch toolbar */
+.tablewrap,.conflicts-wrap{overflow-anchor:none}
+.conflicts-view .conflicts-toolbar{
+ position:sticky;top:0;z-index:5;flex:none;
+ width:calc(100% + 36px);max-width:none;
+ margin:-16px -18px 0;padding:12px 18px;
+ background:var(--card);
+ border-bottom:1px solid var(--line);
+ box-shadow:0 4px 10px rgba(0,0,0,.35);
+}
+.conflicts-wrap .conflict-card,.conflicts-wrap .conflict-card *{scroll-margin-top:110px}

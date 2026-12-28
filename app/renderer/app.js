@@ -25,6 +25,11 @@ async function act(method,args={},opts={}) {
  busy=true;progress=null;render();
  try {
   const v=await H.call(method,args);
+  const newScan=v&&v.rows&&(
+   (method==='pickFolder'&&Array.isArray(v.warnings))||
+   (method==='scan'&&!args.append&&(!!args.root||Array.isArray(args.paths)))
+  );
+  if(newScan){resetRenderScroll=true;pendingRenderScroll=null;}
   accept(v,!!opts.reset);
   if(v&&v.warnings&&v.warnings.length)toast(v.warnings.length+' folder(s) could not be read.',true);
   return v;
@@ -60,11 +65,86 @@ function cacheHTML() {
  const c=S.lookupCache||{bytes:0};
  return '<span id="cacheSize" class="muted">'+esc(cacheSize(c.bytes))+' on disk</span><button type="button" data-a="clearLookupCache" '+(busy?'disabled':'')+'>Clear Cache</button>';
 }
+let renderedFilter=null,resetRenderScroll=false,pendingRenderScroll=null;
+function scrollClamp(value,max){return Math.max(0,Math.min(value||0,Math.max(0,max||0)));}
+function scrollElementSelector(el) {
+ if(el.id)return '#'+CSS.escape(el.id);
+ if(el.classList&&el.classList.contains('tablewrap'))return '.tablewrap';
+ if(el.tagName==='MAIN')return '#app main';
+ if(el.classList&&el.classList.length) {
+  const selector='#app '+el.tagName.toLowerCase()+'.'+CSS.escape(el.classList[0]);
+  if(document.querySelector(selector)===el)return selector;
+ }
+ return null;
+}
+function captureRenderScroll() {
+ const entries=[],seen=new Set();
+ const add=el=>{
+  const selector=scrollElementSelector(el);
+  if(!selector||seen.has(selector))return;
+  seen.add(selector);
+  entries.push({selector,top:el.scrollTop,left:el.scrollLeft});
+ };
+ const wrap=$('.tablewrap');
+ if(wrap) {
+  add(wrap);
+  for(let p=wrap.parentElement;p&&p!==document.body&&p!==document.documentElement;p=p.parentElement)add(p);
+ }
+ for(const el of document.querySelectorAll('#app *')) {
+  if(el.scrollTop||el.scrollLeft)add(el);
+ }
+ return {entries,x:window.scrollX||0,y:window.scrollY||0};
+}
+function restoreRenderScroll(state,reset=false) {
+ for(const entry of state.entries) {
+  const el=$(entry.selector);if(!el)continue;
+  el.scrollTop=reset?0:scrollClamp(entry.top,el.scrollHeight-el.clientHeight);
+  el.scrollLeft=reset?0:scrollClamp(entry.left,el.scrollWidth-el.clientWidth);
+ }
+ const doc=document.scrollingElement||document.documentElement;
+ const x=reset?0:scrollClamp(state.x,doc.scrollWidth-doc.clientWidth);
+ const y=reset?0:scrollClamp(state.y,doc.scrollHeight-doc.clientHeight);
+ if((window.scrollX||0)!==x||(window.scrollY||0)!==y)window.scrollTo({left:x,top:y,behavior:'instant'});
+}
+function captureRenderFocus() {
+ const el=document.activeElement;
+ if(!el||!$('#app').contains(el)||el===document.body)return null;
+ let selector=null;
+ if(el.id)selector='#app #'+CSS.escape(el.id);
+ else if(el.dataset.select)selector='#app [data-select="'+CSS.escape(el.dataset.select)+'"]';
+ else if(el.dataset.conflictCard)selector='#app [data-conflict-card="'+CSS.escape(el.dataset.conflictCard)+'"]';
+ else if(el.dataset.filter)selector='#app [data-filter="'+CSS.escape(el.dataset.filter)+'"]';
+ else if(el.dataset.a) {
+  selector='#app [data-a="'+CSS.escape(el.dataset.a)+'"]';
+  for(const [key,attr] of [['id','data-id'],['conflictKey','data-conflict-key']]) {
+   if(el.dataset[key]!==undefined)selector+='['+attr+'="'+CSS.escape(el.dataset[key])+'"]';
+  }
+ }
+ if(!selector)return null;
+ let start=null,end=null,direction=null;
+ try {
+  if(typeof el.selectionStart==='number'){start=el.selectionStart;end=el.selectionEnd;direction=el.selectionDirection;}
+ }catch{}
+ return {selector,start,end,direction};
+}
+function restoreRenderFocus(state) {
+ if(!state||modal)return;
+ const el=$(state.selector);
+ if(!el||el.disabled)return;
+ el.focus({preventScroll:true});
+ if(state.start!==null&&typeof el.setSelectionRange==='function') {
+  try{el.setSelectionRange(state.start,state.end===null?state.start:state.end,state.direction||'none');}catch{}
+ }
+}
+
 function render() {
- const active=document.activeElement&&document.activeElement.id;
- const caret=active&&typeof document.activeElement.selectionStart==='number'?document.activeElement.selectionStart:null;
  const pathValue=$('#folderPath')?$('#folderPath').value:S.root;
- const scroll=$('.tablewrap')?$('.tablewrap').scrollTop:0;
+ const resetScroll=resetRenderScroll||(renderedFilter!==null&&renderedFilter!==filter);
+ const savedScroll=resetScroll?captureRenderScroll():(pendingRenderScroll||captureRenderScroll());
+ const savedFocus=captureRenderFocus();
+ resetRenderScroll=false;
+ renderedFilter=filter;
+ pendingRenderScroll=null;
  const rows=visible(),ready=S.rows.filter(r=>r.status==='Ready').length;
  const missing=S.rows.filter(r=>r.status.startsWith('Missing')).length;
  const conflicts=S.rows.filter(r=>r.status==='Conflict').length;
@@ -74,7 +154,7 @@ function render() {
  const scopeLabel=TAB_LABELS[filter]||'All comics';
  $('#app').innerHTML=`
  <header>
-  <div class="brand"><img src="logo.png" alt=""><div><h1>Comic Renamer <span>v1.1.5</span></h1><p>Organize your comic library</p></div></div>
+  <div class="brand"><img src="logo.png" alt=""><div><h1>Comic Renamer <span>v1.1.6</span></h1><p>Organize your comic library</p></div></div>
   <nav><button data-a="undo" ${dis()} ${!S.canUndo?'disabled':''}>↶ Undo Last Batch</button><button data-a="settings" ${dis()}>⚙ Settings</button></nav>
  </header>
  <main>
@@ -128,6 +208,13 @@ function render() {
  <div class="footactions"><span class="template"><span class="muted">Format</span> ${esc(S.settings.template)}</span><button class="primary big" data-a="rename" ${dis()} ${!renameable.length?'disabled':''}>Rename Selected (${renameable.length})</button></div></footer>
 `;
  const header=$('#selectAll');if(header)header.indeterminate=chosen.length>0&&!all;
+ restoreRenderScroll(savedScroll,resetScroll);
+ restoreRenderFocus(savedFocus);
+ restoreRenderScroll(savedScroll,resetScroll);
+ // Conflict details reload asynchronously after changes. Keep the intended
+ // position while the temporary loading message makes the list shorter.
+ if(!resetScroll&&filter==='conflict'&&rows.length&&conflictGroups===null)pendingRenderScroll=savedScroll;
+ else if(resetScroll&&filter==='conflict'&&rows.length&&conflictGroups===null)pendingRenderScroll=null;
 }
 
 

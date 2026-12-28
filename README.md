@@ -1,4 +1,4 @@
-# Comic Renamer for Windows 1.1.5
+# Comic Renamer for Windows 1.1.6
 
 Renames .cbz, .cbr, .cb7, .cbt, .pdf and .epub comic books using embedded metadata, filenames and optional online lookups.
 
@@ -8,7 +8,7 @@ Default format:
     Batman - 001 (DC Comics) - 2016-06-15.cbz
 
 ## Install or run portable
-**Comic-Renamer-1.1.5.exe** is a single 64-bit Windows executable.
+**Comic-Renamer-1.1.6.exe** is a single 64-bit Windows executable.
 
 - **Run Portable** uses the app without installing it.
 - **Install to Windows** copies the app to %LocalAppData%\Programs\Comic Renamer, creates Start Menu and Desktop shortcuts, and registers an uninstaller. You can uninstall from Settings or Windows Installed apps. Uninstalling keeps your comic files and saved settings.
@@ -33,6 +33,8 @@ Selection and batch actions apply only to the active status tab: **Ready to rena
 
 ## Conflicts and duplicates
 In **Conflicts**, click anywhere on a comic card outside its action buttons to select or deselect it. **Delete Selected** removes the selected duplicates while always keeping at least one copy in each group. **Keep Both (Selected)** gives every copy in the selected groups a unique filename.
+
+Selecting, deleting, or resolving comics keeps your place in the list. The Conflicts batch toolbar stays pinned at the top while you scroll.
 
 Deleted duplicates go to the Windows Recycle Bin. If the Recycle Bin is unavailable, such as on a mapped network drive or UNC share, the files are moved to a recoverable **_Deleted_Duplicates** folder beside the original files. Folder scans skip this folder.
 
@@ -62,6 +64,7 @@ Settings, saved metadata corrections and undo history are stored in the Windows 
     bash test/run-v113-e2e.sh
     bash test/run-v114-e2e.sh
     bash test/run-v115-e2e.sh
+    bash test/run-v116-e2e.sh
     npm run build:win
 
 The Windows build uses the same Electron and electron-builder setup as the previous renamer apps. On Linux, Wine is used to edit the executable resources.

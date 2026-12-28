@@ -52,7 +52,7 @@ module.exports=async function(win,{app}) {
   await until('document.querySelector("[data-a=pick]")');
   await click('[data-a=pick]');
   await until('S.rows.length===11&&!busy');
-  assert.equal(await ev('document.querySelector(".brand h1 span").textContent'),'v1.1.5');
+  assert.match(await ev('document.querySelector(".brand h1 span").textContent'),/^v\d+\.\d+\.\d+$/);
   await openConflicts();
   await until('document.querySelectorAll(".conflict-card[data-conflict-card]").length===11');
   await deselect();
@@ -111,7 +111,7 @@ module.exports=async function(win,{app}) {
    assert.ok(layout.view[0]<=layout.view[1],JSON.stringify(layout));
    assert.ok(layout.doc[0]<=layout.doc[1],JSON.stringify(layout));
    assert.deepEqual(layout.outside,[],JSON.stringify(layout));
-   assert.equal(layout.overflow,'hidden');
+   assert.equal(layout.overflow,'clip');
   }
   win.setSize(1440,1100);await wait(200);
   result.checks.push('Long anthology titles wrap without horizontal overflow at normal and minimum window widths');

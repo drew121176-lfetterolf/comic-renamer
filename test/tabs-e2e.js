@@ -17,7 +17,7 @@ module.exports=async(win,{app,host})=>{
  try{
   await sleep(700);await until('!busy');
   await click('[data-a=pick]');await until('!busy&&S.rows.length===9');
-  assert.match(await ev("document.querySelector('h1').textContent"),/v1\.1\.5/);
+  assert.match(await ev("document.querySelector('h1').textContent"),/v\d+\.\d+\.\d+/);
   assert.deepEqual(await ev("[...document.querySelectorAll('[data-filter]')].map(b=>b.dataset.filter)"),['all','ready','missing','conflict','unchanged']);
   const groups={};
   for(const t of ['all','ready','missing','conflict','unchanged'])groups[t]=sorted(await ev('C.tabRows(S.rows,'+JSON.stringify(t)+').map(r=>r.id)'));
