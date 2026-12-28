@@ -7,7 +7,7 @@ const C = require('./core/core');
 const { createHost } = require('./core/host');
 
 const APP_NAME = 'Comic Renamer';
-const APP_VERSION = '1.1.6';
+const APP_VERSION = '1.2.0';
 const DELETED_DIR = '_Deleted_Duplicates';
 const SKIP_DIR = /^(\$RECYCLE\.BIN|System Volume Information|@eaDir|#recycle|#snapshot|\.Trash.*|\.recycle|_Deleted_Duplicates)$/i;
 
@@ -33,7 +33,7 @@ function makeHttpError(statusCode, message) {
 function setCors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, If-None-Match');
 }
 
 function sendJson(res, statusCode, payload) {
@@ -126,7 +126,13 @@ function createServer(options = {}) {
       const st = fs.statSync(cacheFile);
       if (st.mtimeMs !== cacheEntryMtime) {
         const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-        cacheEntryCount = parsed && typeof parsed === 'object' ? Object.keys(parsed).length : 0;
+        if (parsed && Array.isArray(parsed.entries)) {
+          cacheEntryCount = parsed.entries.length;
+        } else if (parsed && typeof parsed === 'object') {
+          cacheEntryCount = Object.keys(parsed).length;
+        } else {
+          cacheEntryCount = 0;
+        }
         cacheEntryMtime = st.mtimeMs;
       }
       return cacheEntryCount;
@@ -137,13 +143,17 @@ function createServer(options = {}) {
     }
   }
 
+  // Lightweight progress state — never retains a full serialized state clone!
   let progressState = {
+    type: '',
     running: false,
     current: 0,
     total: 0,
+    name: '',
     notice: '',
     done: false,
-    error: null
+    error: null,
+    summary: null
   };
 
   const host = createHost(Object.assign({
@@ -152,11 +162,23 @@ function createServer(options = {}) {
     progress(p) {
       if (!p) return;
       if (p.type === 'lookup') {
+        progressState.type = 'lookup';
         progressState.current = Number(p.current) || 0;
         progressState.total = Number(p.total) || progressState.total;
+        progressState.name = p.name || '';
         progressState.notice = p.notice || (p.name ? 'Looking up ' + p.name : progressState.notice);
       } else if (p.type === 'scan') {
-        progressState.notice = p.name ? 'Scanning ' + p.name : '';
+        progressState.type = 'scan';
+        progressState.current = Number(p.current) || 0;
+        progressState.total = Number(p.total) || progressState.total;
+        progressState.name = p.name || '';
+        progressState.notice = p.name ? 'Scanning ' + p.name : 'Scanning...';
+      } else if (p.type === 'rename') {
+        progressState.type = 'rename';
+        progressState.current = Number(p.current) || 0;
+        progressState.total = Number(p.total) || progressState.total;
+        progressState.name = p.name || '';
+        progressState.notice = p.name ? 'Renaming ' + p.name : 'Renaming...';
       }
     }
   }, options.hostOptions || {}));
@@ -172,8 +194,8 @@ function createServer(options = {}) {
       else if (status === 'Conflict') counts.conflict++;
       else if (status === 'Unchanged') counts.unchanged++;
 
-      let size = 0;
-      try { size = fs.statSync(r.path).size; } catch {}
+      const size = Number(r.size) || 0;
+      const mtimeMs = Number(r.mtimeMs) || 0;
 
       let relPath = r.name;
       if (baseRoot && r.path) {
@@ -211,6 +233,7 @@ function createServer(options = {}) {
         title: meta.title || '',
         suffix: meta.suffix || '',
         size,
+        mtimeMs,
         renamedInSession: Boolean(r.renamedInSession),
         canRename: Boolean(r.canRename),
         conflictKey: r.conflictKey || '',
@@ -227,7 +250,7 @@ function createServer(options = {}) {
       };
     });
 
-    const lc = raw.lookupCache || { bytes: 0, enabled: true };
+    const lc = raw.lookupCache || { bytes: 0, entries: 0, enabled: true };
     return {
       root: raw.root || '',
       rows,
@@ -235,10 +258,11 @@ function createServer(options = {}) {
       settings: raw.settings || {},
       canUndo: Boolean(raw.canUndo),
       undoCount: Number(raw.undoCount) || 0,
-      gcdStatus: raw.gcdStatus || { connected: false, path: '', seriesCount: 0, issueCount: 0 },
+      gcdStatus: raw.gcdStatus || { connected: false, dbPath: '', seriesCount: 0, issueCount: 0, indexLoaded: false },
       publisherMemoryCount: Number(raw.publisherMemoryCount) || 0,
+      coverCacheStats: raw.coverCacheStats || null,
       lookupCache: {
-        entries: getLookupCacheEntries(),
+        entries: lc.entries !== undefined ? Number(lc.entries) : getLookupCacheEntries(),
         bytes: Number(lc.bytes) || 0,
         enabled: lc.enabled !== false
       }
@@ -316,10 +340,63 @@ function createServer(options = {}) {
       return sendJson(res, 200, browseDirectory(dir));
     }
 
-    // 4. Scan
+    // 4. Scan (supports async: true -> HTTP 202, or sync default -> HTTP 200)
     if (method === 'POST' && pathname === '/api/scan') {
       const body = await readJsonBody(req);
       const scanPath = resolveUnderRoot(body.path || '', comicsRoot);
+      if (body.async === true) {
+        if (progressState.running || host.isBusy()) {
+          return sendJson(res, 409, { error: 'Another operation is already running.' });
+        }
+        if (typeof body.recursive === 'boolean') {
+          await host.call('saveSettings', { recursive: body.recursive });
+        }
+        progressState = {
+          type: 'scan',
+          running: true,
+          current: 0,
+          total: 0,
+          name: '',
+          notice: 'Scanning ' + scanPath + '...',
+          done: false,
+          error: null,
+          summary: null
+        };
+        host.call('scan', { root: scanPath })
+          .then(raw => {
+            const counts = serializeState(raw).counts;
+            progressState = {
+              type: 'scan',
+              running: false,
+              current: counts.all,
+              total: counts.all,
+              name: '',
+              notice: raw.cancelled
+                ? 'Scan cancelled (' + counts.all + ' comic(s) loaded).'
+                : ('Scanned ' + counts.all + ' comic(s) (' + counts.ready + ' ready, ' + counts.conflict + ' conflicts).'),
+              done: true,
+              error: null,
+              summary: { counts, matched: raw.matched || 0, scanIndexHits: raw.scanIndexHits || 0 }
+            };
+          })
+          .catch(err => {
+            progressState = {
+              type: 'scan',
+              running: false,
+              current: progressState.current,
+              total: progressState.total,
+              name: '',
+              notice: '',
+              done: true,
+              error: err.message || 'Scan failed.',
+              summary: null
+            };
+          });
+        return sendJson(res, 202, {
+          started: true,
+          job: { type: 'scan', running: true, current: 0, total: 0, name: '' }
+        });
+      }
       if (typeof body.recursive === 'boolean') {
         await host.call('saveSettings', { recursive: body.recursive });
       }
@@ -335,37 +412,41 @@ function createServer(options = {}) {
       }
       const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(Number.isFinite) : [];
       progressState = {
+        type: 'lookup',
         running: true,
         current: 0,
         total: ids.length,
+        name: '',
         notice: ids.length ? 'Starting online lookup...' : 'Starting lookup...',
         done: false,
-        error: null
+        error: null,
+        summary: null
       };
       host.call('lookup', { ids: ids.length ? ids : undefined })
         .then(raw => {
-          const st = serializeState(raw);
           progressState = {
+            type: 'lookup',
             running: false,
             current: progressState.total || ids.length,
             total: progressState.total || ids.length,
+            name: '',
             notice: raw.cancelled ? 'Lookup cancelled.' : ('Matched ' + (raw.matched || 0) + ' comic(s).'),
             done: true,
             error: null,
-            state: st
+            summary: { matched: raw.matched || 0, lookupErrors: raw.lookupErrors || [] }
           };
         })
-        .catch(async err => {
-          let st;
-          try { st = serializeState(await host.call('state')); } catch {}
+        .catch(err => {
           progressState = {
+            type: 'lookup',
             running: false,
             current: progressState.current,
             total: progressState.total,
+            name: '',
             notice: '',
             done: true,
             error: err.message || 'Lookup failed.',
-            state: st
+            summary: null
           };
         });
       return sendJson(res, 200, { started: true });
@@ -382,7 +463,7 @@ function createServer(options = {}) {
       return sendJson(res, 200, { ok: true });
     }
 
-    // 8. Conflicts
+    // 8. Conflicts (fast, no sync cover extraction)
     if (method === 'GET' && pathname === '/api/conflicts') {
       const raw = await host.call('conflictDetails');
       const groups = (raw.groups || []).map(g => ({
@@ -394,45 +475,63 @@ function createServer(options = {}) {
         classificationLabel: g.classificationLabel,
         suggestedKeepId: g.suggestedKeepId !== undefined ? g.suggestedKeepId : null,
         diskFile: g.diskFile || null,
-        items: (g.items || []).map(it => ({
-          id: it.id,
-          name: it.name,
-          path: it.path,
-          size: it.size || 0,
-          pageCount: it.pageCount || 0,
-          format: it.format || path.extname(it.name || '').toLowerCase(),
-          tags: Array.isArray(it.tags) ? it.tags : [],
-          coverUrl: '/api/cover/' + it.id
-        }))
+        items: (g.items || []).map(it => {
+          const v = Math.round(Number(it.mtimeMs) || 0);
+          return {
+            id: it.id,
+            name: it.name,
+            path: it.path,
+            size: it.size || 0,
+            mtimeMs: it.mtimeMs || 0,
+            pageCount: it.pageCount || 0,
+            format: it.format || path.extname(it.name || '').toLowerCase(),
+            tags: Array.isArray(it.tags) ? it.tags : [],
+            coverUrl: '/api/cover/' + it.id + '?size=card&v=' + v,
+            fullCoverUrl: '/api/cover/' + it.id + '?size=full&v=' + v
+          };
+        })
       }));
       return sendJson(res, 200, { groups });
     }
 
-    // 9. Cover image bytes
+    // 9. Cover image bytes (?size=card|full with ETag & Cache-Control)
     const coverMatch = method === 'GET' && pathname.match(/^\/api\/cover\/(\d+)$/);
     if (coverMatch) {
       const id = Number(coverMatch[1]);
+      const sizeMode = url.searchParams.get('size') === 'full' ? 'full' : 'card';
       let info;
       try {
-        info = await host.call('cover', { id });
+        info = await host.call('cover', { id, size: sizeMode });
       } catch (e) {
         return sendJson(res, 404, { error: e.message || 'Cover not found.' });
       }
-      if (!info || !info.dataUrl) {
+      if (!info || (!info.buffer && !info.dataUrl)) {
         return sendJson(res, 404, { error: 'No cover image available.' });
       }
-      const m = info.dataUrl.match(/^data:([^;]+);base64,(.+)$/);
-      if (!m) {
-        return sendJson(res, 404, { error: 'Invalid cover image data.' });
+      if (info.etag && req.headers['if-none-match'] === info.etag) {
+        setCors(res);
+        res.writeHead(304, {
+          'ETag': info.etag,
+          'Cache-Control': 'public, max-age=60'
+        });
+        return res.end();
       }
-      const mimeType = m[1] || info.mimeType || 'image/jpeg';
-      const buf = Buffer.from(m[2], 'base64');
+      let buf = info.buffer;
+      let mimeType = info.mimeType || 'image/jpeg';
+      if (!buf && info.dataUrl) {
+        const m = info.dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+        if (!m) return sendJson(res, 404, { error: 'Invalid cover image data.' });
+        mimeType = m[1] || mimeType;
+        buf = Buffer.from(m[2], 'base64');
+      }
       setCors(res);
-      res.writeHead(200, {
+      const headers = {
         'Content-Type': mimeType,
         'Content-Length': buf.length,
-        'Cache-Control': 'public, max-age=300'
-      });
+        'Cache-Control': 'public, max-age=60'
+      };
+      if (info.etag) headers['ETag'] = info.etag;
+      res.writeHead(200, headers);
       return res.end(buf);
     }
 
@@ -474,11 +573,61 @@ function createServer(options = {}) {
       });
     }
 
-    // 12. Rename
+    // 12. Rename (supports async: true -> HTTP 202, or sync default -> HTTP 200)
     if (method === 'POST' && pathname === '/api/rename') {
       const body = await readJsonBody(req);
       const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(Number.isFinite) : [];
       if (!ids.length) throw makeHttpError(400, 'Select at least one comic to rename.');
+      if (body.async === true) {
+        if (progressState.running || host.isBusy()) {
+          return sendJson(res, 409, { error: 'Another operation is already running.' });
+        }
+        progressState = {
+          type: 'rename',
+          running: true,
+          current: 0,
+          total: ids.length,
+          name: '',
+          notice: 'Renaming ' + ids.length + ' comic(s)...',
+          done: false,
+          error: null,
+          summary: null
+        };
+        host.call('rename', { ids, expected: body.expected })
+          .then(resData => {
+            const errors = (resData.errors || []).map(e => typeof e === 'string' ? e : (e.name + ': ' + e.error));
+            const renamed = Number(resData.renamed) || 0;
+            const skipped = Math.max(0, ids.length - renamed - errors.length);
+            progressState = {
+              type: 'rename',
+              running: false,
+              current: ids.length,
+              total: ids.length,
+              name: '',
+              notice: 'Renamed ' + renamed + ' comic(s)' + (errors.length ? ' (' + errors.length + ' error(s))' : '') + '.',
+              done: true,
+              error: errors.length && !renamed ? errors[0] : null,
+              summary: { renamed, skipped, errors, metadataWritten: resData.metadataWritten || 0 }
+            };
+          })
+          .catch(err => {
+            progressState = {
+              type: 'rename',
+              running: false,
+              current: progressState.current,
+              total: progressState.total,
+              name: '',
+              notice: '',
+              done: true,
+              error: err.message || 'Rename failed.',
+              summary: null
+            };
+          });
+        return sendJson(res, 202, {
+          started: true,
+          job: { type: 'rename', running: true, current: 0, total: ids.length, name: '' }
+        });
+      }
       const resData = await host.call('rename', { ids, expected: body.expected });
       const errors = (resData.errors || []).map(e => typeof e === 'string' ? e : (e.name + ': ' + e.error));
       const renamed = Number(resData.renamed) || 0;
@@ -492,13 +641,15 @@ function createServer(options = {}) {
       });
     }
 
-    // 13. Undo
+    // 13. Undo (returns both restored and undone for full compatibility)
     if (method === 'POST' && pathname === '/api/undo') {
       await readJsonBody(req);
       const resData = await host.call('undo');
       const errors = (resData.errors || []).map(e => typeof e === 'string' ? e : (e.name + ': ' + e.error));
+      const count = Number(resData.restored) || 0;
       return sendJson(res, 200, {
-        undone: Number(resData.restored) || 0,
+        restored: count,
+        undone: count,
         errors,
         state: serializeState(resData)
       });
@@ -516,7 +667,7 @@ function createServer(options = {}) {
 
     // 15. Get settings
     if (method === 'GET' && pathname === '/api/settings') {
-      const raw = await host.call('state');
+      const raw = await host.call('settings');
       return sendJson(res, 200, {
         settings: raw.settings,
         gcdStatus: raw.gcdStatus
@@ -537,17 +688,28 @@ function createServer(options = {}) {
       });
     }
 
-    // 17. Test Comic Vine API key
+    // 17. Test Comic Vine API key (returns { ok: true } on success, HTTP 400 { ok: false, error } on failure)
     if (method === 'POST' && pathname === '/api/test-key') {
       const body = await readJsonBody(req);
-      const result = await host.call('testKey', { key: body.key });
-      return sendJson(res, 200, result);
+      try {
+        await host.call('testKey', { key: body.key });
+        return sendJson(res, 200, { ok: true });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: (err && err.message) || 'Comic Vine key check failed.' });
+      }
     }
 
     // 18. Clear lookup cache
     if (method === 'POST' && pathname === '/api/cache/clear') {
       await readJsonBody(req);
       const raw = await host.call('clearLookupCache');
+      return sendJson(res, 200, { state: serializeState(raw) });
+    }
+
+    // 18b. Clear publisher memory
+    if (method === 'POST' && pathname === '/api/publisher-memory/clear') {
+      await readJsonBody(req);
+      const raw = await host.call('clearPublisherMemory');
       return sendJson(res, 200, { state: serializeState(raw) });
     }
 
@@ -558,12 +720,17 @@ function createServer(options = {}) {
       return sendJson(res, 200, { state: serializeState(raw) });
     }
 
-    // 20. Batch edit comics
+    // 20. Batch edit comics & batch search
     if (method === 'POST' && pathname === '/api/batch-edit') {
       const body = await readJsonBody(req);
       const op = body.refetchDates || body.volumeId ? 'batchFix' : 'batch';
       const raw = await host.call(op, body);
       return sendJson(res, 200, { state: serializeState(raw) });
+    }
+    if (method === 'POST' && pathname === '/api/batch-search') {
+      const body = await readJsonBody(req);
+      const results = await host.call('batchSearch', body);
+      return sendJson(res, 200, results);
     }
 
     // 21. Search online/local matches for a comic
@@ -633,7 +800,8 @@ if (require.main === module) {
   const app = createServer();
   app.server.listen(port, bindHost, () => {
     console.log('[Comic Renamer v' + APP_VERSION + '] Listening on http://' + bindHost + ':' + port);
-    console.log('[Comic Renamer] Comics root: ' + app.comicsRoot + ' | Config dir: ' + app.configDir);
+    console.log('[Comic Renamer] Comics root: ' + app.comicsRoot);
+    console.log('[Comic Renamer] Config dir:  ' + app.configDir);
   });
   const shutdown = () => {
     console.log('[Comic Renamer] Shutting down...');

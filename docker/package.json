@@ -1,7 +1,7 @@
 {
   "name": "comic-renamer-docker",
-  "version": "1.1.6",
-  "description": "Comic Renamer Unraid Docker server & Web UI (Node 22+ with built-in SQLite GCD support)",
+  "version": "1.2.0",
+  "description": "Comic Renamer Unraid Docker server & Web UI (Node 22+ with built-in SQLite GCD support, 128 GB RAM optimizations, and high-res covers)",
   "private": true,
   "main": "src/server.js",
   "engines": {

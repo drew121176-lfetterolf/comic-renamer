@@ -5,6 +5,9 @@ const {Transform}=require('stream');
 const C=require('./core');
 const {norm,issueKey}=require('./lookup');
 
+const GCD_MMAP_BYTES=8589934592; // 8 GB mmap so full ~7.2 GB gcd.db stays hot in RAM
+const GCD_CACHE_KB=-262144;      // 256 MB SQLite page cache
+
 let _DatabaseSync=null;
 function getDatabaseSync() {
  if(_DatabaseSync)return _DatabaseSync;
@@ -12,6 +15,17 @@ function getDatabaseSync() {
  if(!sqlite||!sqlite.DatabaseSync)throw new Error('SQLite support is unavailable in this runtime.');
  _DatabaseSync=sqlite.DatabaseSync;
  return _DatabaseSync;
+}
+
+function applyRamPragmas(db) {
+ const pragmas=[
+  'PRAGMA mmap_size = '+GCD_MMAP_BYTES,
+  'PRAGMA cache_size = '+GCD_CACHE_KB,
+  'PRAGMA temp_store = MEMORY'
+ ];
+ for(const sql of pragmas) {
+  try { db.exec(sql); } catch {}
+ }
 }
 
 function readZipEntryInfo(zipPath) {
@@ -85,13 +99,12 @@ async function extractGcdZip(zipPath,destDir,onProgress) {
   }
  });
  try {
-  const input=fs.createReadStream(zipPath,{start:info.dataStart,end:info.dataStart+info.cs-1});
-  const output=fs.createWriteStream(tmpPath);
-  if(info.method===8)await pipeline(input,zlib.createInflateRaw(),counter,output);
-  else await pipeline(input,counter,output);
-  if(onProgress)onProgress({written,total:info.us||written,name:base});
+  const src=fs.createReadStream(zipPath,{start:info.dataStart,end:info.dataStart+info.cs-1});
+  const dst=fs.createWriteStream(tmpPath);
+  if(info.method===8)await pipeline(src,zlib.createInflateRaw(),counter,dst);
+  else await pipeline(src,counter,dst);
+  if(onProgress)onProgress({written:info.us||written,total:info.us||written,name:base});
   const verified=verifyGcdDb(tmpPath);
-  try{if(fs.existsSync(outPath))fs.unlinkSync(outPath);}catch{}
   fs.renameSync(tmpPath,outPath);
   return Object.assign({},verified,{dbPath:outPath});
  }catch(e) {
@@ -100,18 +113,32 @@ async function extractGcdZip(zipPath,destDir,onProgress) {
  }
 }
 
+function fastTableCount(db,table,useMaxId) {
+ // Avoid blocking full-table COUNT(*) scans on multi-million-row gcd_issue table
+ if(useMaxId) {
+  try {
+   const row=db.prepare('SELECT COALESCE(MAX(id), 0) AS c FROM '+table).get();
+   if(row&&Number.isFinite(Number(row.c)))return Number(row.c);
+  }catch{}
+ }
+ try {
+  return Number((db.prepare('SELECT COUNT(*) AS c FROM '+table).get()||{}).c||0);
+ }catch{return 0;}
+}
+
 function verifyGcdDb(dbPath) {
  if(!dbPath||!fs.existsSync(dbPath))throw new Error('Database file does not exist.');
  const DatabaseSync=getDatabaseSync();
  let db;
  try {
   db=new DatabaseSync(dbPath,{readOnly:true});
+  applyRamPragmas(db);
   const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table','view')").all().map(r=>String(r.name||'').toLowerCase()));
   const required=['gcd_series','gcd_issue','gcd_publisher'];
   const missing=required.filter(t=>!tables.has(t));
   if(missing.length)throw new Error('This file is not a valid Grand Comics Database dump (missing: '+missing.join(', ')+').');
-  const seriesCount=Number((db.prepare('SELECT COUNT(*) AS c FROM gcd_series').get()||{}).c||0);
-  const issueCount=Number((db.prepare('SELECT COUNT(*) AS c FROM gcd_issue').get()||{}).c||0);
+  const seriesCount=fastTableCount(db,'gcd_series',false);
+  const issueCount=fastTableCount(db,'gcd_issue',true);
   return {ok:true,dbPath,seriesCount,issueCount};
  } finally {
   if(db){try{db.close();}catch{}}
@@ -140,10 +167,15 @@ function parseGcdDate(onSale,keyDate,pubDate,dateSource) {
 function createLocalGcd(initialPath) {
  let dbPath=initialPath||'';
  let db=null,cols=null,statusCache=null;
+ let publisherMap=null;
+ let seriesIndex=null; // Map<normalizedName, Array<SeriesEntry>>
+ let seriesList=null;  // Array<SeriesEntry> for fast prefix fallback
+ let issueStmt=null;
 
  function close() {
   if(db){try{db.close();}catch{}}
   db=null;cols=null;statusCache=null;
+  publisherMap=null;seriesIndex=null;seriesList=null;issueStmt=null;
  }
  function setPath(nextPath) {
   const p=String(nextPath||'').trim();
@@ -151,33 +183,130 @@ function createLocalGcd(initialPath) {
   close();
   dbPath=p;
  }
+ function buildMemoryIndex(conn) {
+  const pMap=new Map();
+  for(const row of conn.prepare('SELECT id, name FROM gcd_publisher').all()) {
+   pMap.set(row.id,String(row.name||'').trim());
+  }
+  const sDeleted=cols.series.has('deleted')?' WHERE COALESCE(deleted,0)=0':'';
+  const sYearBegan=cols.series.has('year_began')?'year_began':'NULL AS year_began';
+  const sIssueCount=cols.series.has('issue_count')?'issue_count':'0 AS issue_count';
+  const sPubId=cols.series.has('publisher_id')?'publisher_id':'NULL AS publisher_id';
+  const rows=conn.prepare('SELECT id, name, '+sYearBegan+', '+sIssueCount+', '+sPubId+' FROM gcd_series'+sDeleted).all();
+
+  const idx=new Map();
+  const list=[];
+  const addKey=(k,entry)=>{
+   if(!k)return;
+   let arr=idx.get(k);
+   if(!arr){arr=[];idx.set(k,arr);}
+   arr.push(entry);
+  };
+
+  for(const r of rows) {
+   const name=String(r.name||'').trim();
+   if(!name)continue;
+   const normName=norm(name);
+   const entry={
+    id:r.id,
+    name,
+    normName,
+    year_began:r.year_began,
+    issue_count:Number(r.issue_count)||0,
+    publisher_name:pMap.get(r.publisher_id)||''
+   };
+   list.push(entry);
+   addKey(normName,entry);
+   if(/^the\s+/i.test(name)) {
+    const noThe=norm(name.replace(/^the\s+/i,''));
+    if(noThe&&noThe!==normName)addKey(noThe,entry);
+   }
+  }
+  publisherMap=pMap;
+  seriesIndex=idx;
+  seriesList=list;
+ }
+
  function open() {
   if(!dbPath||!fs.existsSync(dbPath))return null;
   if(db)return db;
   const DatabaseSync=getDatabaseSync();
   db=new DatabaseSync(dbPath,{readOnly:true});
+  applyRamPragmas(db);
   const colSet=tbl=>new Set(db.prepare('PRAGMA table_info('+tbl+')').all().map(r=>String(r.name||'').toLowerCase()));
   cols={
    series:colSet('gcd_series'),
    issue:colSet('gcd_issue'),
    publisher:colSet('gcd_publisher')
   };
+  buildMemoryIndex(db);
+  const iDeleted=cols.issue.has('deleted')?' AND COALESCE(deleted,0)=0':'';
+  const iOnSale=cols.issue.has('on_sale_date')?'on_sale_date':'NULL AS on_sale_date';
+  const iKeyDate=cols.issue.has('key_date')?'key_date':'NULL AS key_date';
+  const iPubDate=cols.issue.has('publication_date')?'publication_date':'NULL AS publication_date';
+  const iTitle=cols.issue.has('title')?'title':'NULL AS title';
+  issueStmt=db.prepare('SELECT id, number, '+iOnSale+', '+iKeyDate+', '+iPubDate+', '+iTitle+' FROM gcd_issue WHERE series_id=?'+iDeleted);
   return db;
  }
+
  function status() {
-  if(!dbPath)return {connected:false,dbPath:'',seriesCount:0,issueCount:0};
+  if(!dbPath)return {connected:false,dbPath:'',seriesCount:0,issueCount:0,indexLoaded:false};
   if(statusCache)return statusCache;
   try {
    const v=verifyGcdDb(dbPath);
-   statusCache={connected:true,dbPath,seriesCount:v.seriesCount,issueCount:v.issueCount};
+   // Eagerly open & build in-memory series/publisher index so first lookup is instant
+   try { open(); } catch {}
+   statusCache={
+    connected:true,
+    dbPath,
+    seriesCount:seriesList?seriesList.length:v.seriesCount,
+    issueCount:v.issueCount,
+    indexLoaded:Boolean(seriesIndex),
+    mmapBytes:GCD_MMAP_BYTES
+   };
    return statusCache;
   }catch(e) {
-   return {connected:false,dbPath,seriesCount:0,issueCount:0,error:e.message};
+   return {connected:false,dbPath,seriesCount:0,issueCount:0,indexLoaded:false,error:e.message};
   }
  }
+
+ function findSeriesMatches(rawSeries) {
+  const wantSeries=norm(rawSeries);
+  if(!wantSeries||!seriesIndex)return [];
+  const seen=new Set();
+  const out=[];
+  const push=list=>{
+   if(!list)return;
+   for(const sr of list) {
+    if(seen.has(sr.id))continue;
+    seen.add(sr.id);
+    out.push(sr);
+    if(out.length>=30)return;
+   }
+  };
+  push(seriesIndex.get(wantSeries));
+  if(out.length<30&&!/^the\s+/i.test(rawSeries)) {
+   push(seriesIndex.get(norm('The '+rawSeries)));
+  }
+  if(out.length<30&&/^the\s+/i.test(rawSeries)) {
+   push(seriesIndex.get(norm(rawSeries.replace(/^the\s+/i,''))));
+  }
+  // Fast in-memory prefix fallback if no exact normalized match
+  if(!out.length&&seriesList) {
+   for(let i=0;i<seriesList.length&&out.length<30;i++) {
+    const sr=seriesList[i];
+    if(sr.normName.startsWith(wantSeries)) {
+     seen.add(sr.id);
+     out.push(sr);
+    }
+   }
+  }
+  return out;
+ }
+
  function queryIssue(meta,settings={},queryOverride) {
   const conn=open();
-  if(!conn)return [];
+  if(!conn||!issueStmt)return [];
   const rawSeries=String(queryOverride||meta.series||'').trim();
   if(!rawSeries)return [];
   const wantSeries=norm(rawSeries);
@@ -185,37 +314,15 @@ function createLocalGcd(initialPath) {
   const wantYear=String(meta.date||'').slice(0,4);
   const maxIss=Number(meta.seriesMaxIssue)||0;
 
-  const sDeleted=cols.series.has('deleted')?' AND COALESCE(s.deleted,0)=0':'';
-  const sYearBegan=cols.series.has('year_began')?'s.year_began':'NULL AS year_began';
-  const sIssueCount=cols.series.has('issue_count')?'s.issue_count':'0 AS issue_count';
-  const sSql='SELECT s.id, s.name, '+sYearBegan+', '+sIssueCount+', p.name AS publisher_name FROM gcd_series s LEFT JOIN gcd_publisher p ON p.id=s.publisher_id WHERE LOWER(s.name)=LOWER(?)'+sDeleted+' LIMIT 30';
-  let seriesRows=conn.prepare(sSql).all(rawSeries);
-  if(!seriesRows.length&&!/^the\s+/i.test(rawSeries)) {
-   seriesRows=conn.prepare(sSql).all('The '+rawSeries);
-  }
-  if(!seriesRows.length&&/^the\s+/i.test(rawSeries)) {
-   seriesRows=conn.prepare(sSql).all(rawSeries.replace(/^the\s+/i,''));
-  }
-  if(!seriesRows.length) {
-   const likeSql='SELECT s.id, s.name, '+sYearBegan+', '+sIssueCount+', p.name AS publisher_name FROM gcd_series s LEFT JOIN gcd_publisher p ON p.id=s.publisher_id WHERE LOWER(s.name) LIKE LOWER(?)'+sDeleted+' LIMIT 30';
-   seriesRows=conn.prepare(likeSql).all(rawSeries+'%');
-  }
+  const seriesRows=findSeriesMatches(rawSeries);
   if(!seriesRows.length)return [];
 
   const wantIssue=issueKey(meta.issue);
-  const iDeleted=cols.issue.has('deleted')?' AND COALESCE(deleted,0)=0':'';
-  const iOnSale=cols.issue.has('on_sale_date')?'on_sale_date':'NULL AS on_sale_date';
-  const iKeyDate=cols.issue.has('key_date')?'key_date':'NULL AS key_date';
-  const iPubDate=cols.issue.has('publication_date')?'publication_date':'NULL AS publication_date';
-  const iTitle=cols.issue.has('title')?'title':'NULL AS title';
-  const iSql='SELECT id, number, '+iOnSale+', '+iKeyDate+', '+iPubDate+', '+iTitle+' FROM gcd_issue WHERE series_id=?'+iDeleted;
-  const issueStmt=conn.prepare(iSql);
-
   const candidates=[];
   for(const sr of seriesRows) {
    const pub=C.normalizePublisher(sr.publisher_name||'');
-   let score=82;
-   if(norm(sr.name)===wantSeries)score+=10;
+   let score=78;
+   if(sr.normName===wantSeries)score+=10;
    if(wantPub&&pub&&pub.toLowerCase()===wantPub.toLowerCase())score+=8;
    else if(wantPub&&pub&&pub.toLowerCase()!==wantPub.toLowerCase())score-=12;
    if(maxIss&&sr.issue_count&&Number(sr.issue_count)>=maxIss)score+=4;
@@ -248,7 +355,6 @@ function createLocalGcd(initialPath) {
      continue;
     }
    }
-   // Series-only fallback if no issue number specified
    if(!wantIssue) {
     candidates.push({
      source:'Local GCD',
@@ -263,7 +369,7 @@ function createLocalGcd(initialPath) {
   candidates.sort((a,b)=>b.score-a.score);
   return candidates.slice(0,10);
  }
- return {setPath,status,queryIssue,close,getPath:()=>dbPath};
+ return {setPath,status,queryIssue,close,getPath:()=>dbPath,open};
 }
 
-module.exports={verifyGcdDb,extractGcdZip,createLocalGcd,parseGcdDate};
+module.exports={verifyGcdDb,extractGcdZip,createLocalGcd,parseGcdDate,GCD_MMAP_BYTES};

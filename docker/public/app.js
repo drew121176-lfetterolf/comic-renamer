@@ -1,34 +1,59 @@
 (() => {
   'use strict';
-  const C = window.ComicCore;
+
+  const PAGE_SIZE = 200;
+  const COVER_SIZE_KEY = 'comicRenamer.coverSize';
+
+  function loadCoverSize() {
+    try {
+      const v = localStorage.getItem(COVER_SIZE_KEY);
+      if (v === 'medium' || v === 'large' || v === 'xl') return v;
+    } catch {}
+    return 'large';
+  }
+  function saveCoverSize(v) {
+    try { localStorage.setItem(COVER_SIZE_KEY, v); } catch {}
+  }
+
   const S = {
     health: null,
-    state: { root: '', rows: [], counts: { all: 0, ready: 0, missing: 0, conflict: 0, unchanged: 0 }, settings: {}, canUndo: false, lookupCache: { entries: 0, bytes: 0, enabled: true }, gcdStatus: { connected: false } },
+    state: {
+      root: '', rows: [], counts: { all: 0, ready: 0, missing: 0, conflict: 0, unchanged: 0 },
+      settings: {}, canUndo: false, undoCount: 0, gcdStatus: {}, publisherMemoryCount: 0, lookupCache: {}
+    },
     conflicts: [],
-    tab: 'all',
+    tab: (['all','ready','missing','conflict','unchanged'].includes(new URLSearchParams(location.search).get('tab')) ? new URLSearchParams(location.search).get('tab') : 'all'),
     query: '',
-    selected: new Set(),
+    page: 1,
+    showAll: false,
+    coverSize: loadCoverSize(),
+    selectedByTab: { all: new Set(), ready: new Set(), missing: new Set(), unchanged: new Set() },
     conflictSelected: new Set(),
-    scanPath: '/comics',
     busy: false,
     progress: null,
-    toast: null
+    toast: null,
+    scanPath: '/comics',
+    shellBuilt: false
   };
 
   let pollTimer = null;
 
-  function esc(s) {
-    return String(s == null ? '' : s)
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  function curSelected() {
+    if (!S.selectedByTab[S.tab]) S.selectedByTab[S.tab] = new Set();
+    return S.selectedByTab[S.tab];
   }
 
-  function fmtBytes(n) {
-    const b = Number(n) || 0;
-    if (b < 1024) return b + ' B';
-    if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
-    if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + ' MB';
-    return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
-  }
+  const esc = s => String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+  const fmtBytes = n => {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+  };
 
   async function api(method, url, body) {
     const opts = { method, headers: {} };
@@ -42,9 +67,9 @@
     return data;
   }
 
-  function setToast(msg, kind = 'info') {
-    S.toast = msg ? { msg, kind } : null;
-    render();
+  function setToast(msg, type = 'info') {
+    S.toast = msg ? { msg, type } : null;
+    renderToast();
   }
 
   function filteredRows() {
@@ -54,16 +79,43 @@
       if (S.tab === 'missing' && r.status !== 'Missing metadata') return false;
       if (S.tab === 'conflict' && r.status !== 'Conflict') return false;
       if (S.tab === 'unchanged' && r.status !== 'Unchanged') return false;
-      if (!q) return true;
-      return [r.name, r.proposedName, r.proposedRelFolder, r.publisher, r.series, r.date].join(' ').toLowerCase().includes(q);
+      if (q) {
+        const hay = (r.name + ' ' + r.proposedName + ' ' + r.series + ' ' + r.publisher + ' ' + r.relPath).toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
     });
   }
 
   function pruneSelection() {
-    const live = new Set((S.state.rows || []).map(r => r.id));
-    for (const id of [...S.selected]) if (!live.has(id)) S.selected.delete(id);
-    const conflictIds = new Set((S.state.rows || []).filter(r => r.status === 'Conflict').map(r => r.id));
-    for (const id of [...S.conflictSelected]) if (!conflictIds.has(id)) S.conflictSelected.delete(id);
+    const valid = new Set((S.state.rows || []).map(r => r.id));
+    for (const set of Object.values(S.selectedByTab)) {
+      for (const id of [...set]) if (!valid.has(id)) set.delete(id);
+    }
+    const confValid = new Set((S.state.rows || []).filter(r => r.status === 'Conflict').map(r => r.id));
+    for (const id of [...S.conflictSelected]) if (!confValid.has(id)) S.conflictSelected.delete(id);
+  }
+
+  async function refreshState() {
+    try {
+      const [h, st] = await Promise.all([api('GET', '/api/health'), api('GET', '/api/state')]);
+      S.health = h;
+      S.state = st;
+      if (!S.scanPath || S.scanPath === '/comics') S.scanPath = st.root || h.comicsRoot || '/comics';
+      pruneSelection();
+      if (S.tab === 'conflict') await loadConflicts();
+      render();
+      // Check if a background job is currently running
+      const p = await api('GET', '/api/progress').catch(() => null);
+      if (p && p.running) {
+        S.busy = true;
+        S.progress = p;
+        render();
+        startPolling(p.type || 'lookup');
+      }
+    } catch (e) {
+      setToast(e.message, 'error');
+    }
   }
 
   async function loadConflicts() {
@@ -71,156 +123,260 @@
       const data = await api('GET', '/api/conflicts');
       S.conflicts = data.groups || [];
     } catch (e) {
-      S.conflicts = [];
       setToast(e.message, 'error');
     }
   }
 
-  async function refreshState(alsoConflicts = false) {
-    const [health, state] = await Promise.all([
-      S.health ? Promise.resolve(S.health) : api('GET', '/api/health'),
-      api('GET', '/api/state')
-    ]);
-    S.health = health;
-    S.state = state;
-    if (!S.scanPath) S.scanPath = state.root || health.comicsRoot || '/comics';
-    if (state.root) S.scanPath = state.root;
-    pruneSelection();
-    if (alsoConflicts || S.tab === 'conflict') await loadConflicts();
-    render();
+  function statusBadge(r) {
+    if (r.status === 'Ready') return '<span class="badge ready">Ready</span>';
+    if (r.status === 'Conflict') return '<span class="badge conflict">Conflict</span>';
+    if (r.status === 'Unchanged') return '<span class="badge unchanged">Unchanged</span>';
+    return '<span class="badge missing">' + esc(r.statusDetail || 'Missing') + '</span>';
   }
 
-  function render() {
-    // Preserve exact scroll position across re-renders!
-    const prevScroller = document.querySelector('.main-scroll');
-    const savedScroll = prevScroller ? prevScroller.scrollTop : 0;
-
-    const c = S.state.counts || { all: 0, ready: 0, missing: 0, conflict: 0, unchanged: 0 };
-    const rows = filteredRows();
-    const visibleSelected = rows.filter(r => S.selected.has(r.id));
-    const allVisibleChecked = rows.length > 0 && visibleSelected.length === rows.length;
-    const gcd = S.state.gcdStatus || {};
-
-    const tabs = [
-      ['all', 'All', c.all],
-      ['ready', 'Ready to rename', c.ready],
-      ['missing', 'Missing metadata', c.missing],
-      ['conflict', 'Conflicts', c.conflict],
-      ['unchanged', 'Unchanged', c.unchanged]
-    ];
-
-    const rootEl = document.getElementById('app');
-    rootEl.innerHTML = `
+  // Build persistent shell once so #inpSearch and #inpPath NEVER lose focus across re-renders!
+  function buildShell() {
+    if (S.shellBuilt) return;
+    S.shellBuilt = true;
+    const app = document.getElementById('app');
+    app.innerHTML = `
       <div class="shell">
         <div class="topbar">
           <div class="brand">
             <img src="/logo.png" alt="Logo">
             <h1>Comic Renamer</h1>
-            <span class="pill">Unraid Docker v${esc(S.health ? S.health.version : '1.1.6')}</span>
-            ${gcd.connected ? '<span class="pill green">Local GCD: ' + Number(gcd.seriesCount || 0).toLocaleString() + ' series</span>' : ''}
+            <span class="pill" id="versionPill">Unraid Docker v1.2.0</span>
+            <span id="gcdPillWrap"></span>
           </div>
           <div class="actions">
             <button id="btnSettings">Settings</button>
           </div>
         </div>
 
+        <div id="gcdBanner" class="gcd-banner hidden"></div>
+
         <div class="toolbar">
           <div class="path-group">
+            <button id="btnBrowse">Browse…</button>
             <input id="inpPath" type="text" value="${esc(S.scanPath)}" placeholder="/comics">
-            <button id="btnBrowse">Browse</button>
-            <button id="btnScan" class="primary" ${S.busy ? 'disabled' : ''}>Scan Folder</button>
-            <label class="check-inline"><input id="chkRecursive" type="checkbox" ${S.state.settings.recursive !== false ? 'checked' : ''}> Subfolders</label>
+            <label class="check-inline"><input id="chkRecursive" type="checkbox" checked> Subfolders</label>
+            <button id="btnScan" class="primary">Scan</button>
           </div>
-          <div class="actions">
-            <button id="btnLookup" ${S.busy || !S.state.rows.length ? 'disabled' : ''}>Look Up Online</button>
-            <button id="btnRename" class="success" ${S.busy || !S.selected.size ? 'disabled' : ''}>Rename Selected (${S.selected.size})</button>
-            <button id="btnUndo" ${S.busy || !S.state.canUndo ? 'disabled' : ''}>Undo</button>
-            <button id="btnRemoveRenamed" ${S.busy || !S.state.rows.length ? 'disabled' : ''}>Remove Renamed</button>
-          </div>
+          <div class="actions" id="toolbarActions"></div>
         </div>
 
-        ${S.progress && S.progress.running ? `
-          <div class="progress-bar">
-            <span>${esc(S.progress.notice || 'Looking up metadata...')} (${S.progress.current}/${S.progress.total})</span>
-            <div class="progress-track"><div class="progress-fill" style="width:${S.progress.total ? Math.round((S.progress.current / S.progress.total) * 100) : 15}%"></div></div>
-            <button id="btnCancel" class="danger">Cancel</button>
-          </div>
-        ` : ''}
-
-        ${S.toast ? `
-          <div class="toast ${esc(S.toast.kind)}">
-            <span>${esc(S.toast.msg)}</span>
-            <button class="ghost" id="btnCloseToast">✕</button>
-          </div>
-        ` : ''}
+        <div id="progressArea" class="progress-bar-wrap hidden"></div>
+        <div id="toastArea" class="toast hidden"></div>
 
         <div class="tabs-bar">
-          <div class="tabs">
-            ${tabs.map(([id, label, count]) => `
-              <button class="tab ${S.tab === id ? 'active' : ''}" data-tab="${id}">
-                ${esc(label)} <span class="cnt">${count}</span>
-              </button>
-            `).join('')}
+          <div class="tabs" id="tabsArea"></div>
+          <div class="search-box">
+            <input id="inpSearch" type="text" value="" placeholder="Filter comics…" autocomplete="off" spellcheck="false">
           </div>
-          <input id="inpSearch" class="search-box" type="text" value="${esc(S.query)}" placeholder="Filter comics...">
         </div>
 
-        <div class="main-scroll">
-          ${S.tab === 'conflict' ? renderConflicts() : renderTable(rows, allVisibleChecked)}
-        </div>
-
-        <div class="footer-bar">
-          <span>Root: ${esc(S.state.root || (S.health ? S.health.comicsRoot : '/comics'))}</span>
-          <span>Cache: ${S.state.lookupCache.entries} entries (${fmtBytes(S.state.lookupCache.bytes)})</span>
-        </div>
+        <div class="main" id="mainContent"></div>
+        <div class="footer" id="footerBar"></div>
       </div>
     `;
 
-    const nextScroller = document.querySelector('.main-scroll');
-    if (nextScroller) nextScroller.scrollTop = savedScroll;
-    bindEvents();
+    document.getElementById('inpPath').oninput = e => { S.scanPath = e.target.value; };
+    document.getElementById('inpSearch').oninput = e => {
+      S.query = e.target.value;
+      S.page = 1;
+      renderMain();
+      renderTabs();
+    };
+    document.getElementById('btnBrowse').onclick = () => openBrowseModal(S.scanPath, 'scan');
+    document.getElementById('btnScan').onclick = () => doScan();
+    document.getElementById('btnSettings').onclick = () => openSettingsModal();
   }
 
-  function statusBadge(r) {
-    const cls = r.status === 'Ready' ? 'ready' : r.status === 'Conflict' ? 'conflict' : r.status === 'Unchanged' ? 'unchanged' : 'missing';
-    return `<span class="badge ${cls}" title="${esc(r.detail || r.statusDetail)}">${esc(r.statusDetail || r.status)}</span>`;
-  }
-
-  function renderTable(rows, allVisibleChecked) {
-    if (!rows.length) {
-      return `<div class="empty"><h2>${S.state.rows.length ? 'No comics match this filter' : 'No comics scanned yet'}</h2><p>Click <b>Browse</b> or <b>Scan Folder</b> to load comics from <code>/comics</code>.</p></div>`;
+  function renderToast() {
+    const el = document.getElementById('toastArea');
+    if (!el) return;
+    if (!S.toast) {
+      el.className = 'toast hidden';
+      el.innerHTML = '';
+      return;
     }
+    el.className = 'toast ' + (S.toast.type || 'info');
+    el.innerHTML = `<span>${esc(S.toast.msg)}</span><button class="ghost sm" id="btnCloseToast">✕</button>`;
+    const btn = document.getElementById('btnCloseToast');
+    if (btn) btn.onclick = () => setToast(null);
+  }
+
+  function renderProgress() {
+    const el = document.getElementById('progressArea');
+    if (!el) return;
+    const p = S.progress;
+    if (!p || !p.running) {
+      el.className = 'progress-bar-wrap hidden';
+      el.innerHTML = '';
+      return;
+    }
+    const pct = p.total ? Math.min(100, Math.round((p.current / p.total) * 100)) : 0;
+    const label = p.notice || (p.type ? p.type.toUpperCase() + '...' : 'Working...');
+    el.className = 'progress-bar-wrap';
+    el.innerHTML = `
+      <span style="min-width:190px">${esc(label)}</span>
+      <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+      <span class="pill">${p.current}/${p.total || '?'}</span>
+      <button id="btnCancel" class="danger sm">Cancel</button>
+    `;
+    const btn = document.getElementById('btnCancel');
+    if (btn) btn.onclick = () => api('POST', '/api/cancel', {});
+  }
+
+  function renderHeaderAndToolbar() {
+    const verPill = document.getElementById('versionPill');
+    if (verPill) verPill.textContent = 'Unraid Docker v' + (S.health ? S.health.version : '1.2.0');
+
+    const gcd = S.state.gcdStatus || {};
+    const gcdPillWrap = document.getElementById('gcdPillWrap');
+    if (gcdPillWrap) {
+      if (gcd.connected) {
+        gcdPillWrap.innerHTML = `<span class="pill green" title="Mapped into RAM with in-memory series index">Local GCD: ${(gcd.seriesCount || 0).toLocaleString()} series</span>`;
+      } else if (gcd.error) {
+        gcdPillWrap.innerHTML = `<span class="pill red">Local GCD Error</span>`;
+      } else {
+        gcdPillWrap.innerHTML = '';
+      }
+    }
+
+    const gcdBanner = document.getElementById('gcdBanner');
+    if (gcdBanner) {
+      if (gcd.error) {
+        gcdBanner.className = 'gcd-banner';
+        gcdBanner.innerHTML = `
+          <span><strong>Local GCD database failed to open:</strong> ${esc(gcd.error)} (${esc(gcd.dbPath || '')})</span>
+          <button class="sm" id="btnGcdFix">Open Settings</button>
+        `;
+        document.getElementById('btnGcdFix').onclick = () => openSettingsModal();
+      } else {
+        gcdBanner.className = 'gcd-banner hidden';
+        gcdBanner.innerHTML = '';
+      }
+    }
+
+    const inpPath = document.getElementById('inpPath');
+    if (inpPath && document.activeElement !== inpPath) inpPath.value = S.scanPath;
+    const chkRec = document.getElementById('chkRecursive');
+    if (chkRec) chkRec.checked = S.state.settings.recursive !== false;
+    const btnScan = document.getElementById('btnScan');
+    if (btnScan) btnScan.disabled = S.busy;
+    const btnBrowse = document.getElementById('btnBrowse');
+    if (btnBrowse) btnBrowse.disabled = S.busy;
+
+    const sel = curSelected();
+    const selCount = S.tab === 'conflict' ? S.conflictSelected.size : sel.size;
+    const c = S.state.counts || { all: 0 };
+    const actionsEl = document.getElementById('toolbarActions');
+    if (actionsEl) {
+      actionsEl.innerHTML = `
+        <button id="btnLookup" ${S.busy || !c.all ? 'disabled' : ''}>Look Up Metadata</button>
+        ${S.tab !== 'conflict' && sel.size >= 2 ? `<button id="btnBatchFix" ${S.busy ? 'disabled' : ''}>Batch Fix (${sel.size})</button>` : ''}
+        ${S.tab !== 'conflict' && sel.size >= 1 ? `<button id="btnResetSel" ${S.busy ? 'disabled' : ''}>Reset to Filename</button>` : ''}
+        <button id="btnRename" class="success" ${S.busy || S.tab === 'conflict' || !sel.size ? 'disabled' : ''}>Rename Selected (${S.tab === 'conflict' ? 0 : sel.size})</button>
+        <button id="btnUndo" ${S.busy || !S.state.canUndo ? 'disabled' : ''}>Undo${S.state.undoCount ? ' (' + S.state.undoCount + ')' : ''}</button>
+        <button id="btnRemoveRenamed" ${S.busy || !c.all ? 'disabled' : ''}>Remove Renamed</button>
+      `;
+      document.getElementById('btnLookup').onclick = () => doLookup();
+      document.getElementById('btnRename').onclick = () => doRename();
+      document.getElementById('btnUndo').onclick = () => doUndo();
+      document.getElementById('btnRemoveRenamed').onclick = () => doRemoveRenamed();
+      const btnBatch = document.getElementById('btnBatchFix');
+      if (btnBatch) btnBatch.onclick = () => openBatchFixModal([...sel]);
+      const btnReset = document.getElementById('btnResetSel');
+      if (btnReset) btnReset.onclick = () => doReset([...sel]);
+    }
+  }
+
+  function renderTabs() {
+    const c = S.state.counts || { all: 0, ready: 0, missing: 0, conflict: 0, unchanged: 0 };
+    const tabsEl = document.getElementById('tabsArea');
+    if (!tabsEl) return;
+    tabsEl.innerHTML = [
+      ['all', 'All', c.all],
+      ['ready', 'Ready', c.ready],
+      ['missing', 'Missing', c.missing],
+      ['conflict', 'Conflicts', c.conflict],
+      ['unchanged', 'Unchanged', c.unchanged]
+    ].map(([k, label, cnt]) => `
+      <button class="tab ${S.tab === k ? 'active' : ''}" data-tab="${k}">
+        ${label} <span class="cnt">${cnt}</span>
+      </button>
+    `).join('');
+    tabsEl.querySelectorAll('[data-tab]').forEach(btn => {
+      btn.onclick = async () => {
+        S.tab = btn.dataset.tab;
+        S.page = 1;
+        if (S.tab === 'conflict') await loadConflicts();
+        render();
+      };
+    });
+  }
+
+  function renderTable() {
+    const allRows = filteredRows();
+    if (!allRows.length) {
+      return `<div class="empty"><h2>${S.state.rows.length ? 'No matching comics' : 'No comics scanned yet'}</h2>
+        <p>${S.state.rows.length ? 'Try another tab or clear your filter.' : 'Choose a folder under /comics and click Scan to get started.'}</p></div>`;
+    }
+    const sel = curSelected();
+    const total = allRows.length;
+    const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    if (S.page > totalPages) S.page = totalPages;
+    const startIdx = S.showAll ? 0 : (S.page - 1) * PAGE_SIZE;
+    const pageRows = S.showAll ? allRows : allRows.slice(startIdx, startIdx + PAGE_SIZE);
+    const allPageSelected = pageRows.length > 0 && pageRows.every(r => sel.has(r.id));
+
+    const pagerHtml = total > PAGE_SIZE ? `
+      <div class="pager">
+        <span>Showing ${startIdx + 1}–${startIdx + pageRows.length} of ${total.toLocaleString()} comic${total === 1 ? '' : 's'}</span>
+        <div class="actions">
+          ${!S.showAll ? `
+            <button class="sm" id="btnPrevPage" ${S.page <= 1 ? 'disabled' : ''}>‹ Prev</button>
+            <span>Page ${S.page} / ${totalPages}</span>
+            <button class="sm" id="btnNextPage" ${S.page >= totalPages ? 'disabled' : ''}>Next ›</button>
+          ` : ''}
+          <button class="sm" id="btnToggleShowAll">${S.showAll ? 'Paginate (' + PAGE_SIZE + '/page)' : 'Show all (' + total.toLocaleString() + ')'}</button>
+        </div>
+      </div>
+    ` : '';
+
     return `
-      <table class="grid">
+      ${pagerHtml}
+      <table>
         <thead>
           <tr>
-            <th class="col-chk"><input type="checkbox" id="chkAll" ${allVisibleChecked ? 'checked' : ''}></th>
+            <th class="col-chk"><input type="checkbox" id="chkAll" ${allPageSelected ? 'checked' : ''} title="Select page rows"></th>
             <th class="col-cur">Current File</th>
-            <th class="col-prop">Proposed Name</th>
+            <th class="col-new">Proposed Name</th>
             <th class="col-stat">Status</th>
             <th class="col-src">Source</th>
             <th class="col-pub">Publisher</th>
             <th class="col-date">Date</th>
-            <th class="col-act">Action</th>
+            <th class="col-act"></th>
           </tr>
         </thead>
         <tbody>
-          ${rows.map(r => `
-            <tr class="${S.selected.has(r.id) ? 'sel' : ''}" data-row-id="${r.id}">
-              <td class="col-chk"><input type="checkbox" class="row-chk" data-id="${r.id}" ${S.selected.has(r.id) ? 'checked' : ''}></td>
-              <td class="col-cur">
-                <div class="wrap-text cover-hover-target" data-cover-id="${r.id}">${esc(r.name)}</div>
+          ${pageRows.map(r => `
+            <tr class="${sel.has(r.id) ? 'selected' : ''}" data-row-id="${r.id}">
+              <td class="col-chk"><input type="checkbox" class="row-chk" data-id="${r.id}" ${sel.has(r.id) ? 'checked' : ''}></td>
+              <td class="col-cur wrap-text cover-hover-target" data-cover-id="${r.id}" data-cover-v="${Math.round(r.mtimeMs || 0)}">
+                <div>${esc(r.name)}</div>
                 <div class="sub-path">${esc(r.relPath)} · ${fmtBytes(r.size)}</div>
               </td>
-              <td class="col-prop">
-                <div class="wrap-text">${esc(r.proposedName)}</div>
+              <td class="col-new wrap-text">
+                <div>${esc(r.proposedName)}</div>
                 ${r.proposedRelFolder ? '<div class="sub-path">📁 ' + esc(r.proposedRelFolder) + '</div>' : ''}
               </td>
               <td class="col-stat">${statusBadge(r)}</td>
               <td class="col-src"><span class="badge src">${esc(r.source || 'Filename')}</span></td>
               <td class="col-pub wrap-text">${esc(r.publisher || '—')}</td>
               <td class="col-date">${esc(r.date || '—')}</td>
-              <td class="col-act"><button data-edit="${r.id}">Fix</button></td>
+              <td class="col-act"><button class="sm" data-edit="${r.id}">Fix</button></td>
             </tr>
           `).join('')}
         </tbody>
@@ -231,7 +387,6 @@
   function renderConflicts() {
     const q = S.query.trim().toLowerCase();
     const groups = (S.conflicts || []).filter(g => !q || g.targetPath.toLowerCase().includes(q) || g.items.some(i => i.name.toLowerCase().includes(q)));
-    const allIds = groups.flatMap(g => g.items.map(i => i.id));
     if (!groups.length) {
       return `<div class="empty"><h2>No conflicts</h2><p>All scanned comics have unique target filenames.</p></div>`;
     }
@@ -240,30 +395,37 @@
         <div class="conflicts-sticky">
           <div>
             <strong>${groups.length} conflict group${groups.length === 1 ? '' : 's'}</strong>
-            <span class="conflicts-note"> · Tap cards to select. Deleting moves duplicates to <code>_Deleted_Duplicates</code> and always keeps at least 1 copy per group.</span>
+            <span class="conflicts-note"> · Tap cards to select. Tap 🔍 to zoom full-res. Deleting moves duplicates to <code>_Deleted_Duplicates</code> and always keeps ≥1 copy.</span>
           </div>
           <div class="actions">
+            <div class="size-toggle" title="Cover card size">
+              <button data-cover-size="medium" class="${S.coverSize === 'medium' ? 'active' : ''}">Medium</button>
+              <button data-cover-size="large" class="${S.coverSize === 'large' ? 'active' : ''}">Large</button>
+              <button data-cover-size="xl" class="${S.coverSize === 'xl' ? 'active' : ''}">XL</button>
+            </div>
             <button id="btnConfSelectDupes">Select Non-Suggested</button>
             <button id="btnConfClear">Clear (${S.conflictSelected.size})</button>
             <button id="btnConfDelete" class="danger" ${S.busy || !S.conflictSelected.size ? 'disabled' : ''}>Delete Selected (${S.conflictSelected.size})</button>
             <button id="btnConfKeepBoth" class="primary" ${S.busy || !S.conflictSelected.size ? 'disabled' : ''}>Keep Both (Selected)</button>
           </div>
         </div>
-        ${groups.map(g => `
+        ${groups.map((g, gIdx) => `
           <div class="conflict-group">
             <div class="conflict-head">
               <div class="conflict-target">Target: ${esc(g.proposed || g.targetPath)}</div>
               <span class="pill ${g.classification === 'variant' ? 'amber' : 'red'}">${esc(g.classificationLabel)}</span>
-              <button data-keep-group="${esc(g.conflictKey)}" ${S.busy ? 'disabled' : ''}>Keep Both</button>
+              ${g.items.length >= 2 ? `<button class="sm" data-compare-group="${gIdx}">🔍 Compare Side-by-Side</button>` : ''}
+              <button class="sm" data-keep-group="${esc(g.conflictKey)}" ${S.busy ? 'disabled' : ''}>Keep Both</button>
             </div>
-            <div class="conflict-cards">
+            <div class="conflict-cards size-${esc(S.coverSize)}">
               ${g.items.map(it => {
                 const isSel = S.conflictSelected.has(it.id);
                 const isKeep = g.suggestedKeepId === it.id;
                 return `
                   <div class="conflict-card ${isSel ? 'selected' : ''} ${isKeep ? 'suggested' : ''}" data-conf-card="${it.id}">
-                    <div class="cover-box">
-                      <img src="${esc(it.coverUrl)}" alt="Cover" loading="lazy" onerror="this.style.display='none';this.parentElement.textContent='No Cover'">
+                    <div class="cover-box" data-zoom-card="${it.id}">
+                      <button class="zoom-btn" data-zoom-id="${it.id}" title="View full-resolution cover">🔍</button>
+                      <img src="${esc(it.coverUrl)}" alt="Cover" loading="lazy" onerror="this.style.display='none';this.parentElement.insertAdjacentHTML('beforeend','<span>No Cover</span>')">
                     </div>
                     <div class="card-body">
                       <div class="card-top">
@@ -290,97 +452,144 @@
     `;
   }
 
-  function bindEvents() {
-    const inpPath = document.getElementById('inpPath');
-    if (inpPath) inpPath.oninput = e => { S.scanPath = e.target.value; };
+  function renderMain() {
+    const mainEl = document.getElementById('mainContent');
+    if (!mainEl) return;
+    const prevScroll = mainEl.scrollTop;
+    mainEl.innerHTML = S.tab === 'conflict' ? renderConflicts() : renderTable();
+    mainEl.scrollTop = prevScroll;
+    bindMainEvents(mainEl);
+  }
 
-    const inpSearch = document.getElementById('inpSearch');
-    if (inpSearch) inpSearch.oninput = e => { S.query = e.target.value; render(); };
+  function renderFooter() {
+    const f = document.getElementById('footerBar');
+    if (!f) return;
+    const c = S.state.counts || { all: 0, ready: 0, missing: 0, conflict: 0 };
+    const lc = S.state.lookupCache || {};
+    f.innerHTML = `
+      <span>Root: ${esc(S.state.root || (S.health && S.health.comicsRoot) || '/comics')} · ${c.all.toLocaleString()} comic(s)</span>
+      <span>v${esc(S.health ? S.health.version : '1.2.0')} · Publisher memory: ${S.state.publisherMemoryCount || 0} · Lookup cache: ${lc.entries || 0} (${fmtBytes(lc.bytes || 0)})</span>
+    `;
+  }
 
-    const btnCloseToast = document.getElementById('btnCloseToast');
-    if (btnCloseToast) btnCloseToast.onclick = () => setToast(null);
+  function render() {
+    buildShell();
+    renderHeaderAndToolbar();
+    renderProgress();
+    renderToast();
+    renderTabs();
+    renderMain();
+    renderFooter();
+  }
 
-    document.querySelectorAll('[data-tab]').forEach(btn => {
-      btn.onclick = async () => {
-        S.tab = btn.dataset.tab;
-        if (S.tab === 'conflict') await loadConflicts();
-        render();
-      };
-    });
+  function findConflictItemById(id) {
+    for (const g of S.conflicts) {
+      const it = g.items.find(x => x.id === id);
+      if (it) return { group: g, item: it };
+    }
+    return null;
+  }
 
-    const btnBrowse = document.getElementById('btnBrowse');
-    if (btnBrowse) btnBrowse.onclick = () => openBrowseModal(S.scanPath);
+  function bindMainEvents(mainEl) {
+    // Pagination controls
+    const btnPrev = document.getElementById('btnPrevPage');
+    if (btnPrev) btnPrev.onclick = () => { if (S.page > 1) { S.page--; renderMain(); mainEl.scrollTop = 0; } };
+    const btnNext = document.getElementById('btnNextPage');
+    if (btnNext) btnNext.onclick = () => { S.page++; renderMain(); mainEl.scrollTop = 0; };
+    const btnShowAll = document.getElementById('btnToggleShowAll');
+    if (btnShowAll) btnShowAll.onclick = () => { S.showAll = !S.showAll; S.page = 1; renderMain(); };
 
-    const btnScan = document.getElementById('btnScan');
-    if (btnScan) btnScan.onclick = () => doScan();
-
-    const btnLookup = document.getElementById('btnLookup');
-    if (btnLookup) btnLookup.onclick = () => doLookup();
-
-    const btnCancel = document.getElementById('btnCancel');
-    if (btnCancel) btnCancel.onclick = () => api('POST', '/api/cancel', {});
-
-    const btnRename = document.getElementById('btnRename');
-    if (btnRename) btnRename.onclick = () => doRename();
-
-    const btnUndo = document.getElementById('btnUndo');
-    if (btnUndo) btnUndo.onclick = () => doUndo();
-
-    const btnRemoveRenamed = document.getElementById('btnRemoveRenamed');
-    if (btnRemoveRenamed) btnRemoveRenamed.onclick = () => doRemoveRenamed();
-
-    const btnSettings = document.getElementById('btnSettings');
-    if (btnSettings) btnSettings.onclick = () => openSettingsModal();
-
+    // Table selection (tab-scoped)
+    const sel = curSelected();
     const chkAll = document.getElementById('chkAll');
     if (chkAll) chkAll.onchange = e => {
-      const rows = filteredRows();
-      for (const r of rows) {
-        if (e.target.checked) S.selected.add(r.id);
-        else S.selected.delete(r.id);
+      const allRows = filteredRows();
+      const startIdx = S.showAll ? 0 : (S.page - 1) * PAGE_SIZE;
+      const pageRows = S.showAll ? allRows : allRows.slice(startIdx, startIdx + PAGE_SIZE);
+      for (const r of pageRows) {
+        if (e.target.checked) sel.add(r.id);
+        else sel.delete(r.id);
       }
-      render();
+      renderHeaderAndToolbar();
+      renderMain();
     };
 
-    document.querySelectorAll('.row-chk').forEach(chk => {
+    mainEl.querySelectorAll('.row-chk').forEach(chk => {
       chk.onchange = e => {
         const id = Number(chk.dataset.id);
-        if (e.target.checked) S.selected.add(id);
-        else S.selected.delete(id);
-        render();
+        if (e.target.checked) sel.add(id);
+        else sel.delete(id);
+        renderHeaderAndToolbar();
+        renderMain();
       };
     });
 
-    document.querySelectorAll('[data-edit]').forEach(btn => {
+    mainEl.querySelectorAll('[data-edit]').forEach(btn => {
       btn.onclick = () => openEditModal(Number(btn.dataset.edit));
     });
 
     // Hover cover preview
     const hoverBox = document.getElementById('hoverCover');
     const hoverImg = document.getElementById('hoverCoverImg');
-    document.querySelectorAll('.cover-hover-target').forEach(el => {
+    mainEl.querySelectorAll('.cover-hover-target').forEach(el => {
       el.onmouseenter = e => {
-        hoverImg.src = '/api/cover/' + el.dataset.coverId;
+        const v = el.dataset.coverV || '0';
+        hoverImg.src = '/api/cover/' + el.dataset.coverId + '?size=card&v=' + v;
         hoverImg.onload = () => hoverBox.classList.remove('hidden');
         hoverImg.onerror = () => hoverBox.classList.add('hidden');
-        hoverBox.style.left = Math.min(window.innerWidth - 190, e.clientX + 18) + 'px';
-        hoverBox.style.top = Math.min(window.innerHeight - 260, e.clientY + 12) + 'px';
+        hoverBox.style.left = Math.min(window.innerWidth - 230, e.clientX + 18) + 'px';
+        hoverBox.style.top = Math.min(window.innerHeight - 320, e.clientY + 12) + 'px';
       };
       el.onmousemove = e => {
-        hoverBox.style.left = Math.min(window.innerWidth - 190, e.clientX + 18) + 'px';
-        hoverBox.style.top = Math.min(window.innerHeight - 260, e.clientY + 12) + 'px';
+        hoverBox.style.left = Math.min(window.innerWidth - 230, e.clientX + 18) + 'px';
+        hoverBox.style.top = Math.min(window.innerHeight - 320, e.clientY + 12) + 'px';
       };
       el.onmouseleave = () => hoverBox.classList.add('hidden');
     });
 
-    // Conflict cards tap-to-select (preserves scroll position!)
-    document.querySelectorAll('[data-conf-card]').forEach(card => {
+    // Cover size toggle (Medium / Large / XL)
+    mainEl.querySelectorAll('[data-cover-size]').forEach(btn => {
+      btn.onclick = () => {
+        S.coverSize = btn.dataset.coverSize;
+        saveCoverSize(S.coverSize);
+        renderMain();
+      };
+    });
+
+    // Single-cover zoom button & double-click
+    mainEl.querySelectorAll('[data-zoom-id]').forEach(btn => {
+      btn.onclick = e => {
+        e.stopPropagation();
+        const found = findConflictItemById(Number(btn.dataset.zoomId));
+        if (found) openCoverLightbox(found.item, found.group);
+      };
+    });
+    mainEl.querySelectorAll('[data-zoom-card]').forEach(box => {
+      box.ondblclick = e => {
+        e.stopPropagation();
+        const found = findConflictItemById(Number(box.dataset.zoomCard));
+        if (found) openCoverLightbox(found.item, found.group);
+      };
+    });
+
+    // Side-by-side compare modal
+    const q = S.query.trim().toLowerCase();
+    const visibleGroups = (S.conflicts || []).filter(g => !q || g.targetPath.toLowerCase().includes(q) || g.items.some(i => i.name.toLowerCase().includes(q)));
+    mainEl.querySelectorAll('[data-compare-group]').forEach(btn => {
+      btn.onclick = () => {
+        const g = visibleGroups[Number(btn.dataset.compareGroup)];
+        if (g) openCompareLightbox(g);
+      };
+    });
+
+    // Conflict card tap-to-select (preserves scroll position!)
+    mainEl.querySelectorAll('[data-conf-card]').forEach(card => {
       card.onclick = e => {
         if (e.target.closest('button')) return;
         const id = Number(card.dataset.confCard);
         if (S.conflictSelected.has(id)) S.conflictSelected.delete(id);
         else S.conflictSelected.add(id);
-        render();
+        renderMain();
       };
     });
 
@@ -392,19 +601,16 @@
           if (it.id !== g.suggestedKeepId) S.conflictSelected.add(it.id);
         }
       }
-      render();
+      renderMain();
     };
-
     const btnConfClear = document.getElementById('btnConfClear');
-    if (btnConfClear) btnConfClear.onclick = () => { S.conflictSelected.clear(); render(); };
-
+    if (btnConfClear) btnConfClear.onclick = () => { S.conflictSelected.clear(); renderMain(); };
     const btnConfDelete = document.getElementById('btnConfDelete');
     if (btnConfDelete) btnConfDelete.onclick = () => doDeleteConflicts();
-
     const btnConfKeepBoth = document.getElementById('btnConfKeepBoth');
     if (btnConfKeepBoth) btnConfKeepBoth.onclick = () => doKeepBothSelected();
 
-    document.querySelectorAll('[data-keep-group]').forEach(btn => {
+    mainEl.querySelectorAll('[data-keep-group]').forEach(btn => {
       btn.onclick = async () => {
         S.busy = true; render();
         try {
@@ -419,35 +625,61 @@
     });
   }
 
+  // Async Scan with live progress polling
   async function doScan() {
-    S.busy = true; setToast('Scanning ' + S.scanPath + '...');
+    S.busy = true;
+    S.progress = { type: 'scan', running: true, current: 0, total: 0, notice: 'Starting scan...' };
+    render();
     try {
       const recursive = document.getElementById('chkRecursive')?.checked !== false;
-      const state = await api('POST', '/api/scan', { path: S.scanPath, recursive });
-      S.state = state;
-      S.selected = new Set(state.rows.filter(r => r.status === 'Ready').map(r => r.id));
-      S.conflictSelected.clear();
-      if (S.tab === 'conflict') await loadConflicts();
-      setToast('Scanned ' + state.counts.all + ' comic(s) (' + state.counts.ready + ' ready, ' + state.counts.conflict + ' conflicts).', 'ok');
-    } catch (e) { setToast(e.message, 'error'); }
-    finally { S.busy = false; render(); }
-  }
-
-  async function doLookup() {
-    const ids = S.selected.size ? [...S.selected] : S.state.rows.filter(r => r.status === 'Missing metadata').map(r => r.id);
-    const targetIds = ids.length ? ids : S.state.rows.map(r => r.id);
-    if (!targetIds.length) return;
-    S.busy = true; render();
-    try {
-      await api('POST', '/api/lookup', { ids: targetIds });
-      startPolling();
+      await api('POST', '/api/scan', { path: S.scanPath, recursive, async: true });
+      startPolling('scan');
     } catch (e) {
       S.busy = false;
+      S.progress = null;
+      render();
       setToast(e.message, 'error');
     }
   }
 
-  function startPolling() {
+  async function doLookup() {
+    const sel = curSelected();
+    const ids = sel.size ? [...sel] : S.state.rows.filter(r => r.status === 'Missing metadata').map(r => r.id);
+    const targetIds = ids.length ? ids : S.state.rows.map(r => r.id);
+    if (!targetIds.length) return;
+    S.busy = true;
+    S.progress = { type: 'lookup', running: true, current: 0, total: targetIds.length, notice: 'Starting lookup...' };
+    render();
+    try {
+      await api('POST', '/api/lookup', { ids: targetIds });
+      startPolling('lookup');
+    } catch (e) {
+      S.busy = false;
+      S.progress = null;
+      render();
+      setToast(e.message, 'error');
+    }
+  }
+
+  // Async Rename with live progress polling
+  async function doRename() {
+    const ids = [...curSelected()];
+    if (!ids.length) return;
+    S.busy = true;
+    S.progress = { type: 'rename', running: true, current: 0, total: ids.length, notice: 'Renaming ' + ids.length + ' comic(s)...' };
+    render();
+    try {
+      await api('POST', '/api/rename', { ids, async: true });
+      startPolling('rename');
+    } catch (e) {
+      S.busy = false;
+      S.progress = null;
+      render();
+      setToast(e.message, 'error');
+    }
+  }
+
+  function startPolling(jobType) {
     clearInterval(pollTimer);
     pollTimer = setInterval(async () => {
       try {
@@ -456,36 +688,29 @@
         if (!p.running && p.done) {
           clearInterval(pollTimer);
           S.busy = false;
-          if (p.state) {
-            S.state = p.state;
+          const st = await api('GET', '/api/state');
+          S.state = st;
+          if (jobType === 'scan') {
+            S.selectedByTab.ready = new Set(st.rows.filter(r => r.status === 'Ready').map(r => r.id));
+            S.selectedByTab.all = new Set(st.rows.filter(r => r.status === 'Ready').map(r => r.id));
+            S.conflictSelected.clear();
+          } else {
             pruneSelection();
           }
           if (S.tab === 'conflict') await loadConflicts();
-          setToast(p.error ? p.error : (p.notice || 'Lookup complete.'), p.error ? 'error' : 'ok');
-        } else {
           render();
+          setToast(p.error ? p.error : (p.notice || 'Operation complete.'), p.error ? 'error' : 'ok');
+        } else {
+          renderProgress();
         }
       } catch (e) {
         clearInterval(pollTimer);
         S.busy = false;
+        S.progress = null;
+        render();
         setToast(e.message, 'error');
       }
-    }, 500);
-  }
-
-  async function doRename() {
-    const ids = [...S.selected];
-    if (!ids.length) return;
-    S.busy = true; render();
-    try {
-      const res = await api('POST', '/api/rename', { ids });
-      S.state = res.state;
-      pruneSelection();
-      if (S.tab === 'conflict') await loadConflicts();
-      const msg = 'Renamed ' + res.renamed + ' comic(s)' + (res.errors.length ? ' (' + res.errors.length + ' error(s))' : '') + '.';
-      setToast(msg, res.errors.length ? 'error' : 'ok');
-    } catch (e) { setToast(e.message, 'error'); }
-    finally { S.busy = false; render(); }
+    }, 350);
   }
 
   async function doUndo() {
@@ -495,7 +720,20 @@
       S.state = res.state;
       pruneSelection();
       if (S.tab === 'conflict') await loadConflicts();
-      setToast('Restored ' + res.undone + ' comic(s).', 'ok');
+      setToast('Restored ' + (res.restored ?? res.undone ?? 0) + ' comic(s).', 'ok');
+    } catch (e) { setToast(e.message, 'error'); }
+    finally { S.busy = false; render(); }
+  }
+
+  async function doReset(ids) {
+    if (!ids || !ids.length) return;
+    S.busy = true; render();
+    try {
+      const res = await api('POST', '/api/reset', { ids });
+      S.state = res.state;
+      pruneSelection();
+      if (S.tab === 'conflict') await loadConflicts();
+      setToast('Reset ' + ids.length + ' comic(s) to filename/embedded metadata.', 'ok');
     } catch (e) { setToast(e.message, 'error'); }
     finally { S.busy = false; render(); }
   }
@@ -543,8 +781,119 @@
   }
 
   function closeModal() { document.getElementById('modalRoot').innerHTML = ''; }
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
-  async function openBrowseModal(startPath) {
+  // Single-cover Full-Res Lightbox
+  function openCoverLightbox(item, group) {
+    const m = document.getElementById('modalRoot');
+    const isKeep = group && group.suggestedKeepId === item.id;
+    m.innerHTML = `
+      <div class="modal-backdrop" id="mb">
+        <div class="modal lightbox">
+          <div class="modal-head">
+            <h2 class="wrap-text">${esc(item.name)}</h2>
+            <button class="ghost" id="mClose">✕</button>
+          </div>
+          <div class="modal-body">
+            <div class="lightbox-img-wrap">
+              <img id="lbImg" src="${esc(item.fullCoverUrl || item.coverUrl)}" alt="Full-resolution cover">
+            </div>
+            <div class="inline" style="justify-content:space-between;flex-wrap:wrap">
+              <div class="card-meta">
+                <span class="pill">${esc((item.format || '').toUpperCase().replace('.', ''))}</span>
+                <span>Size: <strong>${fmtBytes(item.size)}</strong></span>
+                <span>Pages: <strong>${item.pageCount || '—'}</strong></span>
+                <span>Resolution: <strong id="lbRes">Loading…</strong></span>
+                ${isKeep ? '<span class="tag keep">Suggested Keep</span>' : ''}
+              </div>
+              <div class="tag-list">${(item.tags || []).map(t => '<span class="tag">' + esc(t) + '</span>').join('')}</div>
+            </div>
+          </div>
+          <div class="modal-foot">
+            ${group && group.items.length >= 2 ? '<button id="btnOpenCompare">Compare Group Side-by-Side</button>' : ''}
+            <button id="mDone" class="primary">Close</button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById('mClose').onclick = closeModal;
+    document.getElementById('mDone').onclick = closeModal;
+    document.getElementById('mb').onclick = e => { if (e.target.id === 'mb') closeModal(); };
+    const img = document.getElementById('lbImg');
+    img.onload = () => {
+      const r = document.getElementById('lbRes');
+      if (r) r.textContent = img.naturalWidth + ' × ' + img.naturalHeight + ' px';
+    };
+    const cmpBtn = document.getElementById('btnOpenCompare');
+    if (cmpBtn) cmpBtn.onclick = () => openCompareLightbox(group);
+  }
+
+  // Full-Screen Side-by-Side Duplicate Cover Compare Lightbox
+  function openCompareLightbox(group) {
+    const m = document.getElementById('modalRoot');
+    m.innerHTML = `
+      <div class="modal-backdrop" id="mb">
+        <div class="modal lightbox">
+          <div class="modal-head">
+            <h2 class="wrap-text">Side-by-Side Compare — ${esc(group.proposed || group.targetPath)}</h2>
+            <button class="ghost" id="mClose">✕</button>
+          </div>
+          <div class="modal-body">
+            <div class="compare-grid">
+              ${group.items.map(it => {
+                const isSel = S.conflictSelected.has(it.id);
+                const isKeep = group.suggestedKeepId === it.id;
+                return `
+                  <div class="compare-pane ${isSel ? 'selected' : ''} ${isKeep ? 'suggested' : ''}" data-cmp-pane="${it.id}">
+                    <div class="compare-img-wrap">
+                      <img src="${esc(it.fullCoverUrl || it.coverUrl)}" data-cmp-res="res-${it.id}" alt="Cover">
+                    </div>
+                    <div class="card-top">
+                      <input type="checkbox" class="cmp-chk" data-cmp-id="${it.id}" ${isSel ? 'checked' : ''}>
+                      <div class="card-name">${esc(it.name)}</div>
+                    </div>
+                    <div class="card-meta">
+                      <span>${esc((it.format || '').toUpperCase().replace('.', ''))}</span>
+                      <span><strong>${fmtBytes(it.size)}</strong></span>
+                      <span>${it.pageCount ? it.pageCount + ' pages' : 'Pages: —'}</span>
+                      <span id="res-${it.id}">Loading…</span>
+                    </div>
+                    <div class="tag-list">
+                      ${isKeep ? '<span class="tag keep">Suggested Keep</span>' : ''}
+                      ${(it.tags || []).map(t => '<span class="tag">' + esc(t) + '</span>').join('')}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+          <div class="modal-foot">
+            <span class="hint" style="margin-right:auto">Check duplicates to select them for deletion or Keep Both.</span>
+            <button id="mDone" class="primary">Done</button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById('mClose').onclick = () => { closeModal(); renderMain(); };
+    document.getElementById('mDone').onclick = () => { closeModal(); renderMain(); };
+    document.getElementById('mb').onclick = e => { if (e.target.id === 'mb') { closeModal(); renderMain(); } };
+    m.querySelectorAll('img[data-cmp-res]').forEach(img => {
+      img.onload = () => {
+        const el = document.getElementById(img.dataset.cmpRes);
+        if (el) el.textContent = img.naturalWidth + ' × ' + img.naturalHeight + ' px';
+      };
+    });
+    m.querySelectorAll('.cmp-chk').forEach(chk => {
+      chk.onchange = () => {
+        const id = Number(chk.dataset.cmpId);
+        const pane = m.querySelector('[data-cmp-pane="' + id + '"]');
+        if (chk.checked) { S.conflictSelected.add(id); if (pane) pane.classList.add('selected'); }
+        else { S.conflictSelected.delete(id); if (pane) pane.classList.remove('selected'); }
+      };
+    });
+  }
+
+  async function openBrowseModal(startPath, mode = 'scan', onPicked) {
     let current = startPath || (S.health ? S.health.comicsRoot : '/comics');
     async function loadDir(p) {
       const data = await api('GET', '/api/browse?path=' + encodeURIComponent(p || ''));
@@ -554,7 +903,7 @@
         <div class="modal-backdrop" id="mb">
           <div class="modal">
             <div class="modal-head">
-              <h2>Browse Comics Folder</h2>
+              <h2>${mode === 'output' ? 'Choose Output Folder' : 'Browse Comics Folder'}</h2>
               <button class="ghost" id="mClose">✕</button>
             </div>
             <div class="modal-body">
@@ -569,7 +918,7 @@
             </div>
             <div class="modal-foot">
               <button id="mCancel">Cancel</button>
-              <button id="mChoose" class="primary">Scan This Folder</button>
+              <button id="mChoose" class="primary">${mode === 'output' ? 'Use This Folder' : 'Scan This Folder'}</button>
             </div>
           </div>
         </div>
@@ -577,7 +926,15 @@
       document.getElementById('mClose').onclick = closeModal;
       document.getElementById('mCancel').onclick = closeModal;
       document.getElementById('mb').onclick = e => { if (e.target.id === 'mb') closeModal(); };
-      document.getElementById('mChoose').onclick = () => { S.scanPath = current; closeModal(); doScan(); };
+      document.getElementById('mChoose').onclick = () => {
+        if (mode === 'output' && typeof onPicked === 'function') {
+          onPicked(current);
+        } else {
+          S.scanPath = current;
+          closeModal();
+          doScan();
+        }
+      };
       m.querySelectorAll('[data-dir]').forEach(el => {
         el.onclick = () => loadDir(el.dataset.dir);
       });
@@ -585,8 +942,8 @@
     try { await loadDir(current); } catch (e) { setToast(e.message, 'error'); }
   }
 
-  function openSettingsModal() {
-    const s = S.state.settings || {};
+  function openSettingsModal(overrides = {}) {
+    const s = Object.assign({}, S.state.settings || {}, overrides);
     const gcd = S.state.gcdStatus || {};
     const m = document.getElementById('modalRoot');
     m.innerHTML = `
@@ -597,67 +954,77 @@
             <button class="ghost" id="mClose">✕</button>
           </div>
           <div class="modal-body">
-            <div class="hint">Saving Settings immediately updates proposed names and folders for your current list without touching files on disk.</div>
-            <label class="field">
-              <span>Filename &amp; Folder Template</span>
+            <div class="field">
+              <label>Filename / Folder Template</label>
               <input id="sTemplate" type="text" value="${esc(s.template || '')}">
-            </label>
-            <div class="presets">
-              ${(C.FOLDER_PRESETS || []).map(p => '<button type="button" data-preset="' + esc(p.template) + '">' + esc(p.label) + '</button>').join('')}
+              <span class="hint">Tokens: {series} {issue} {volume} {publisher} {date} {year} {title} — use / to create folders (e.g. {publisher}/{series}/...)</span>
             </div>
-            <label class="field">
-              <span>Output Folder inside /comics (optional — leave blank to rename in place)</span>
-              <input id="sOutputDir" type="text" value="${esc(s.outputDir || '')}" placeholder="/comics/Organized">
-            </label>
-            <div class="field-row">
-              <label class="field">
-                <span>Issue Padding (digits)</span>
-                <input id="sPadding" type="number" min="1" max="6" value="${esc(s.padding || 3)}">
-              </label>
-              <label class="field">
-                <span>Date Format</span>
+            <div class="field">
+              <label>Output Folder (optional, must be inside /comics)</label>
+              <div class="inline">
+                <input id="sOutputDir" type="text" value="${esc(s.outputDir || '')}" placeholder="Leave blank to rename in place">
+                <button id="btnPickOutput">Browse…</button>
+              </div>
+            </div>
+            <div class="grid2">
+              <div class="field">
+                <label>Issue Padding (digits)</label>
+                <input id="sPadding" type="number" min="1" max="6" value="${Number(s.padding) || 3}">
+              </div>
+              <div class="field">
+                <label>Date Format</label>
                 <select id="sDateFormat">
                   <option value="YYYY-MM-DD" ${s.dateFormat === 'YYYY-MM-DD' ? 'selected' : ''}>YYYY-MM-DD</option>
+                  <option value="YYYY-MM" ${s.dateFormat === 'YYYY-MM' ? 'selected' : ''}>YYYY-MM</option>
                   <option value="YYYY" ${s.dateFormat === 'YYYY' ? 'selected' : ''}>YYYY</option>
                 </select>
-              </label>
-            </div>
-            <label class="field">
-              <span>Publication Date Preference</span>
-              <select id="sDateSource">
-                <option value="store_date" ${s.dateSource === 'store_date' ? 'selected' : ''}>Store / Release Date</option>
-                <option value="cover_date" ${s.dateSource === 'cover_date' ? 'selected' : ''}>Cover Date</option>
-              </select>
-            </label>
-            <div class="field-row">
-              <label class="check-inline"><input id="sOnline" type="checkbox" ${s.online ? 'checked' : ''}> Auto online lookup on scan</label>
-              <label class="check-inline"><input id="sIncomplete" type="checkbox" ${s.allowIncomplete ? 'checked' : ''}> Allow rename if date/publisher missing</label>
-              <label class="check-inline"><input id="sWriteXml" type="checkbox" ${s.writeComicInfo ? 'checked' : ''}> Write ComicInfo.xml into .cbz</label>
-              <label class="check-inline"><input id="sRemoveEmpty" type="checkbox" ${s.removeEmptyFolders ? 'checked' : ''}> Remove empty folders after move</label>
-              <label class="check-inline"><input id="sCache" type="checkbox" ${s.saveLookupCache !== false ? 'checked' : ''}> Save lookup cache</label>
-            </div>
-            <label class="field">
-              <span>Comic Vine API Key (optional)</span>
-              <div class="inline">
-                <input id="sKey" type="password" value="${esc(s.comicVineKey || '')}" placeholder="Paste your free Comic Vine API key">
-                <button type="button" id="btnTestKey">Test Key</button>
               </div>
-              <div id="keyMsg" class="hint"></div>
-            </label>
-            <div class="field-row">
-              <label class="field"><span>Metron Username (optional)</span><input id="sMetronUser" type="text" value="${esc(s.metronUser || '')}"></label>
-              <label class="field"><span>Metron Password / Token</span><input id="sMetronPass" type="password" value="${esc(s.metronPassword || '')}"></label>
             </div>
-            <label class="field">
-              <span>Local comics.org GCD SQLite Database (place .db/.sqlite in /config)</span>
+            <div class="grid2">
+              <div class="field">
+                <label>Date Preference</label>
+                <select id="sDateSource">
+                  <option value="store_date" ${s.dateSource !== 'cover_date' ? 'selected' : ''}>On-sale / Release Date</option>
+                  <option value="cover_date" ${s.dateSource === 'cover_date' ? 'selected' : ''}>Cover Date</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Comic Vine API Key</label>
+                <div class="inline">
+                  <input id="sKey" type="text" autocomplete="off" spellcheck="false" value="${esc(s.comicVineKey || '')}" placeholder="Paste Comic Vine key">
+                  <button id="btnTestKey">Test</button>
+                </div>
+                <span class="hint" id="keyMsg"></span>
+              </div>
+            </div>
+            <div class="grid2">
+              <div class="field">
+                <label>Metron Username (optional)</label>
+                <input id="sMetronUser" type="text" value="${esc(s.metronUser || '')}">
+              </div>
+              <div class="field">
+                <label>Metron Password (optional)</label>
+                <input id="sMetronPass" type="password" value="${esc(s.metronPassword || '')}">
+              </div>
+            </div>
+            <div class="field">
+              <label>Local comics.org GCD SQLite Database Path (inside /config)</label>
               <div class="inline">
                 <input id="sGcdPath" type="text" value="${esc(s.gcdDbPath || '')}" placeholder="/config/gcd.db">
-                ${gcd.connected ? '<button type="button" id="btnDisconnectGcd">Disconnect</button>' : ''}
+                ${gcd.connected ? '<button id="btnDisconnectGcd">Disconnect</button>' : ''}
               </div>
-              <div class="hint">${gcd.connected ? 'Connected: ' + Number(gcd.seriesCount || 0).toLocaleString() + ' series, ' + Number(gcd.issueCount || 0).toLocaleString() + ' issues.' : 'Not connected. Drop your comics.org SQLite file into /mnt/user/appdata/comic-renamer/ and enter /config/<filename>.db.'}</div>
-            </label>
-            <div class="inline">
-              <button type="button" id="btnClearCache">Clear Lookup Cache (${S.state.lookupCache.entries} entries)</button>
+              <span class="hint">${gcd.connected ? 'Connected (RAM-mapped): ' + (gcd.seriesCount || 0).toLocaleString() + ' series, ' + (gcd.issueCount || 0).toLocaleString() + ' issues' : (gcd.error ? 'Error: ' + esc(gcd.error) : 'Drop your extracted gcd.db in /mnt/user/appdata/comic-renamer/ and enter /config/gcd.db')}</span>
+            </div>
+            <div class="grid2">
+              <label class="check-inline"><input id="sOnline" type="checkbox" ${s.online !== false ? 'checked' : ''}> Auto-lookup on scan</label>
+              <label class="check-inline"><input id="sIncomplete" type="checkbox" ${s.allowIncomplete ? 'checked' : ''}> Allow renaming incomplete metadata</label>
+              <label class="check-inline"><input id="sWriteXml" type="checkbox" ${s.writeComicInfo ? 'checked' : ''}> Write ComicInfo.xml into .cbz</label>
+              <label class="check-inline"><input id="sRemoveEmpty" type="checkbox" ${s.removeEmptyFolders ? 'checked' : ''}> Remove empty source folders</label>
+              <label class="check-inline"><input id="sCache" type="checkbox" ${s.saveLookupCache !== false ? 'checked' : ''}> Save lookup cache on disk</label>
+            </div>
+            <div class="inline" style="justify-content:space-between;flex-wrap:wrap;padding-top:4px;border-top:1px solid var(--border)">
+              <button id="btnClearCache">Clear Lookup Cache (${(S.state.lookupCache && S.state.lookupCache.entries) || 0})</button>
+              <button id="btnClearPubMem">Clear Publisher Memory (${S.state.publisherMemoryCount || 0})</button>
             </div>
           </div>
           <div class="modal-foot">
@@ -667,12 +1034,34 @@
         </div>
       </div>
     `;
+
+    const captureForm = () => ({
+      template: document.getElementById('sTemplate').value,
+      outputDir: document.getElementById('sOutputDir').value,
+      padding: Number(document.getElementById('sPadding').value),
+      dateFormat: document.getElementById('sDateFormat').value,
+      dateSource: document.getElementById('sDateSource').value,
+      online: document.getElementById('sOnline').checked,
+      allowIncomplete: document.getElementById('sIncomplete').checked,
+      writeComicInfo: document.getElementById('sWriteXml').checked,
+      removeEmptyFolders: document.getElementById('sRemoveEmpty').checked,
+      saveLookupCache: document.getElementById('sCache').checked,
+      comicVineKey: document.getElementById('sKey').value,
+      metronUser: document.getElementById('sMetronUser').value,
+      metronPassword: document.getElementById('sMetronPass').value,
+      gcdDbPath: document.getElementById('sGcdPath').value
+    });
+
     document.getElementById('mClose').onclick = closeModal;
     document.getElementById('mCancel').onclick = closeModal;
     document.getElementById('mb').onclick = e => { if (e.target.id === 'mb') closeModal(); };
-    m.querySelectorAll('[data-preset]').forEach(b => {
-      b.onclick = () => { document.getElementById('sTemplate').value = b.dataset.preset; };
-    });
+    document.getElementById('btnPickOutput').onclick = () => {
+      const draft = captureForm();
+      openBrowseModal(draft.outputDir || S.scanPath, 'output', picked => {
+        draft.outputDir = picked;
+        openSettingsModal(draft);
+      });
+    };
     document.getElementById('btnTestKey').onclick = async () => {
       const el = document.getElementById('keyMsg');
       el.textContent = 'Testing key...';
@@ -686,37 +1075,112 @@
       const res = await api('POST', '/api/gcd/disconnect', {});
       S.state = res.state;
       closeModal();
+      render();
       setToast('Disconnected local GCD database.', 'ok');
     };
     document.getElementById('btnClearCache').onclick = async () => {
       const res = await api('POST', '/api/cache/clear', {});
       S.state = res.state;
+      render();
       setToast('Cleared lookup cache.', 'ok');
+      closeModal();
+    };
+    document.getElementById('btnClearPubMem').onclick = async () => {
+      const res = await api('POST', '/api/publisher-memory/clear', {});
+      S.state = res.state;
+      render();
+      setToast('Cleared saved publisher memory.', 'ok');
       closeModal();
     };
     document.getElementById('mSave').onclick = async () => {
       try {
-        const payload = {
-          template: document.getElementById('sTemplate').value,
-          outputDir: document.getElementById('sOutputDir').value,
-          padding: Number(document.getElementById('sPadding').value),
-          dateFormat: document.getElementById('sDateFormat').value,
-          dateSource: document.getElementById('sDateSource').value,
-          online: document.getElementById('sOnline').checked,
-          allowIncomplete: document.getElementById('sIncomplete').checked,
-          writeComicInfo: document.getElementById('sWriteXml').checked,
-          removeEmptyFolders: document.getElementById('sRemoveEmpty').checked,
-          saveLookupCache: document.getElementById('sCache').checked,
-          comicVineKey: document.getElementById('sKey').value,
-          metronUser: document.getElementById('sMetronUser').value,
-          metronPassword: document.getElementById('sMetronPass').value,
-          gcdDbPath: document.getElementById('sGcdPath').value
-        };
+        const payload = captureForm();
         const res = await api('POST', '/api/settings', payload);
         S.state = res.state;
-        if (S.tab === 'conflict') await loadConflicts();
         closeModal();
-        setToast('Settings saved and previews updated.', 'ok');
+        render();
+        setToast('Settings saved.', 'ok');
+      } catch (e) { setToast(e.message, 'error'); }
+    };
+  }
+
+  function openBatchFixModal(ids) {
+    const sample = S.state.rows.find(r => r.id === ids[0]);
+    const m = document.getElementById('modalRoot');
+    m.innerHTML = `
+      <div class="modal-backdrop" id="mb">
+        <div class="modal">
+          <div class="modal-head">
+            <h2>Batch Fix Match (${ids.length} comics)</h2>
+            <button class="ghost" id="mClose">✕</button>
+          </div>
+          <div class="modal-body">
+            <div class="field">
+              <label>Search Online Series (optional)</label>
+              <div class="inline">
+                <input id="bfQuery" type="text" value="${esc(sample ? sample.series : '')}" placeholder="Series name to search">
+                <button id="btnBfSearch">Search</button>
+              </div>
+              <div id="bfResults" class="match-list" style="display:none"></div>
+            </div>
+            <div class="grid2">
+              <div class="field"><label><input type="checkbox" id="chkBfSeries"> Apply Series</label><input id="bfSeries" type="text" value="${esc(sample ? sample.series : '')}"></div>
+              <div class="field"><label><input type="checkbox" id="chkBfPub"> Apply Publisher</label><input id="bfPub" type="text" value="${esc(sample ? sample.publisher : '')}"></div>
+              <div class="field"><label><input type="checkbox" id="chkBfVol"> Apply Volume</label><input id="bfVol" type="text" value="${esc(sample ? sample.volume : '')}"></div>
+              <div class="field"><label><input type="checkbox" id="chkBfDate"> Apply Date (YYYY-MM-DD / YYYY)</label><input id="bfDate" type="text" value=""></div>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button id="mCancel">Cancel</button>
+            <button id="mApply" class="primary">Apply to ${ids.length} Comics</button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById('mClose').onclick = closeModal;
+    document.getElementById('mCancel').onclick = closeModal;
+    document.getElementById('mb').onclick = e => { if (e.target.id === 'mb') closeModal(); };
+    document.getElementById('btnBfSearch').onclick = async () => {
+      const box = document.getElementById('bfResults');
+      box.style.display = 'block';
+      box.innerHTML = '<div class="match-item"><span class="hint">Searching…</span></div>';
+      try {
+        const res = await api('POST', '/api/batch-search', { ids, query: document.getElementById('bfQuery').value });
+        const list = res.results || [];
+        if (!list.length) {
+          box.innerHTML = '<div class="match-item"><span class="hint">No series matches found.</span></div>';
+          return;
+        }
+        box.innerHTML = list.map((it, idx) => `
+          <div class="match-item" data-bidx="${idx}">
+            <span class="wrap-text">${esc(it.label || it.series || '')}</span>
+            <span class="badge src">${esc(it.source || '')}</span>
+          </div>
+        `).join('');
+        box.querySelectorAll('[data-bidx]').forEach(el => {
+          el.onclick = () => {
+            const pick = list[Number(el.dataset.bidx)];
+            if (pick.series) { document.getElementById('bfSeries').value = pick.series; document.getElementById('chkBfSeries').checked = true; }
+            if (pick.publisher) { document.getElementById('bfPub').value = pick.publisher; document.getElementById('chkBfPub').checked = true; }
+            if (pick.volume) { document.getElementById('bfVol').value = pick.volume; document.getElementById('chkBfVol').checked = true; }
+          };
+        });
+      } catch (e) {
+        box.innerHTML = '<div class="match-item"><span class="hint">' + esc(e.message) + '</span></div>';
+      }
+    };
+    document.getElementById('mApply').onclick = async () => {
+      const changes = {};
+      if (document.getElementById('chkBfSeries').checked) changes.series = document.getElementById('bfSeries').value;
+      if (document.getElementById('chkBfPub').checked) changes.publisher = document.getElementById('bfPub').value;
+      if (document.getElementById('chkBfVol').checked) changes.volume = document.getElementById('bfVol').value;
+      if (document.getElementById('chkBfDate').checked) changes.date = document.getElementById('bfDate').value;
+      try {
+        const res = await api('POST', '/api/batch-edit', { ids, changes });
+        S.state = res.state;
+        closeModal();
+        render();
+        setToast('Updated ' + ids.length + ' comic(s).', 'ok');
       } catch (e) { setToast(e.message, 'error'); }
     };
   }
@@ -729,32 +1193,31 @@
       <div class="modal-backdrop" id="mb">
         <div class="modal">
           <div class="modal-head">
-            <h2>Fix Match / Edit Metadata</h2>
+            <h2>Fix Metadata — ${esc(r.name)}</h2>
             <button class="ghost" id="mClose">✕</button>
           </div>
           <div class="modal-body">
-            <div class="hint wrap-text">${esc(r.name)}</div>
-            <div class="inline">
-              <input id="eQuery" type="text" value="${esc(r.series)}" placeholder="Search series name...">
-              <button id="eSearch" class="primary">Search</button>
+            <div class="grid2">
+              <div class="field"><label>Series</label><input id="eSeries" type="text" value="${esc(r.series)}"></div>
+              <div class="field"><label>Issue</label><input id="eIssue" type="text" value="${esc(r.issue)}"></div>
+              <div class="field"><label>Publisher</label><input id="ePublisher" type="text" value="${esc(r.publisher)}"></div>
+              <div class="field"><label>Date (YYYY-MM-DD / YYYY-MM / YYYY)</label><input id="eDate" type="text" value="${esc(r.date)}"></div>
+              <div class="field"><label>Volume</label><input id="eVolume" type="text" value="${esc(r.volume)}"></div>
+              <div class="field"><label>Suffix (e.g. Copy 2, Variant)</label><input id="eSuffix" type="text" value="${esc(r.suffix)}"></div>
             </div>
-            <div id="eMatches" class="match-list"><div class="match-item"><span class="hint">Click Search to find matches from Local GCD / Comic Vine / Wikipedia / Open Library.</span></div></div>
-            <div class="field-row">
-              <label class="field"><span>Series</span><input id="eSeries" type="text" value="${esc(r.series)}"></label>
-              <label class="field"><span>Issue</span><input id="eIssue" type="text" value="${esc(r.issue)}"></label>
-            </div>
-            <div class="field-row">
-              <label class="field"><span>Publisher</span><input id="ePublisher" type="text" value="${esc(r.publisher)}"></label>
-              <label class="field"><span>Date (YYYY-MM-DD or YYYY)</span><input id="eDate" type="text" value="${esc(r.date)}"></label>
-            </div>
-            <div class="field-row">
-              <label class="field"><span>Volume</span><input id="eVolume" type="text" value="${esc(r.volume || '')}"></label>
-              <label class="field"><span>Suffix (optional)</span><input id="eSuffix" type="text" value="${esc(r.suffix || '')}"></label>
+            <div class="field">
+              <label>Search Local GCD &amp; Online Sources</label>
+              <div class="inline">
+                <input id="eQuery" type="text" value="${esc(r.series)}" placeholder="Series search query">
+                <button id="btnSearchMatches">Search</button>
+              </div>
+              <div id="matchResults" class="match-list" style="display:none"></div>
             </div>
           </div>
           <div class="modal-foot">
+            <button id="mReset" style="margin-right:auto">Reset to Filename</button>
             <button id="mCancel">Cancel</button>
-            <button id="mSave" class="primary">Apply Metadata</button>
+            <button id="mSave" class="primary">Save Metadata</button>
           </div>
         </div>
       </div>
@@ -762,14 +1225,28 @@
     document.getElementById('mClose').onclick = closeModal;
     document.getElementById('mCancel').onclick = closeModal;
     document.getElementById('mb').onclick = e => { if (e.target.id === 'mb') closeModal(); };
-    document.getElementById('eSearch').onclick = async () => {
-      const box = document.getElementById('eMatches');
-      box.innerHTML = '<div class="match-item"><span class="hint">Searching...</span></div>';
+    document.getElementById('mReset').onclick = async () => {
+      closeModal();
+      await doReset([r.id]);
+    };
+    document.getElementById('btnSearchMatches').onclick = async () => {
+      const box = document.getElementById('matchResults');
+      box.style.display = 'block';
+      box.innerHTML = '<div class="match-item"><span class="hint">Searching…</span></div>';
       try {
-        const res = await api('POST', '/api/search', { id: r.id, query: document.getElementById('eQuery').value });
+        const res = await api('POST', '/api/search', {
+          id: r.id,
+          query: document.getElementById('eQuery').value,
+          meta: {
+            series: document.getElementById('eSeries').value,
+            issue: document.getElementById('eIssue').value,
+            publisher: document.getElementById('ePublisher').value,
+            date: document.getElementById('eDate').value
+          }
+        });
         const list = res.results || [];
         if (!list.length) {
-          box.innerHTML = '<div class="match-item"><span class="hint">No matches found. Edit fields manually below.</span></div>';
+          box.innerHTML = '<div class="match-item"><span class="hint">No matches found.</span></div>';
           return;
         }
         box.innerHTML = list.map((it, idx) => `
@@ -808,6 +1285,7 @@
         S.state = res.state;
         if (S.tab === 'conflict') await loadConflicts();
         closeModal();
+        render();
         setToast('Updated metadata for ' + r.name + '.', 'ok');
       } catch (e) { setToast(e.message, 'error'); }
     };

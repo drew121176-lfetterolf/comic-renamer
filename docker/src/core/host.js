@@ -8,6 +8,9 @@ const {verifyGcdDb,extractGcdZip,createLocalGcd}=require('./gcd-local');
 const DELETED_DIR='_Deleted_Duplicates';
 const SKIP=/^(\$RECYCLE\.BIN|System Volume Information|@eaDir|#recycle|#snapshot|\.Trash.*|\.recycle|_Deleted_Duplicates)$/i;
 const key=p=>{const r=path.resolve(p);return process.platform==='win32'?r.toLowerCase():r;};
+// Case-insensitive destination key catches collisions on Unraid/Linux SMB shares mounted on Windows
+const ciKey=p=>path.resolve(p).toLowerCase();
+
 function exists(p){try{fs.lstatSync(p);return true;}catch(e){if(e.code==='ENOENT')return false;throw e;}}
 function normalizeInput(p) {
  let s=String(p||'').trim();
@@ -43,13 +46,12 @@ function safeMove(from,to) {
  const destDir=path.dirname(to);
  if(!exists(destDir))fs.mkdirSync(destDir,{recursive:true});
  if(conflictOnDisk(from,to))throw new Error('A file with the destination name already exists. Nothing was overwritten.');
- const caseOnly=process.platform==='win32'&&from.toLowerCase()===to.toLowerCase();
- if(caseOnly) {
+ const caseOnly=from.toLowerCase()===to.toLowerCase();
+ if(caseOnly&&process.platform==='win32') {
    const tmp=path.join(path.dirname(from),'.comic-rename-'+crypto.randomUUID()+'.tmp');
    fs.renameSync(from,tmp);
    try{fs.renameSync(tmp,to);}catch(e){if(!exists(from))fs.renameSync(tmp,from);throw e;}
  } else {
-   // A native rename notifies Windows Explorer and network shares of the new name.
    try {
      fs.renameSync(from,to);
    } catch(e) {
@@ -76,57 +78,119 @@ function safeMove(from,to) {
    }
  }
  if(!exists(to)) {
-   const e=new Error('Windows did not confirm the renamed file. Check the folder before trying again.');
+   const e=new Error('File system did not confirm the renamed file. Check the folder before trying again.');
    e.code='RENAME_UNVERIFIED';throw e;
  }
 }
 function cleanupEmptyDirs(dirs,protectedDirs) {
- const stop=new Set(protectedDirs.filter(Boolean).map(d=>key(d)));
+ const stop=new Set(protectedDirs.filter(Boolean).map(d=>ciKey(d)));
  const sorted=[...new Set(dirs.filter(Boolean).map(d=>path.resolve(d)))].sort((a,b)=>b.length-a.length);
  for(let cur of sorted) {
-   while(cur) {
-     const k=key(cur);
-     if(stop.has(k))break;
+   while(cur&&!stop.has(ciKey(cur))) {
      const parent=path.dirname(cur);
      if(parent===cur)break;
      try {
-       const ents=fs.readdirSync(cur);
-       if(ents.length>0)break;
+       const entries=fs.readdirSync(cur);
+       if(entries.length)break;
        fs.rmdirSync(cur);
+       cur=parent;
      }catch{break;}
-     cur=parent;
    }
  }
 }
 function validSource(source) {
  return typeof source==='string'&&source.split(' + ').every(s=>['ComicVine','GCD','Local GCD','Wikipedia','OpenLibrary','Metron'].includes(s));
 }
+
 function createHost(opts) {
  const dir=opts.dataDir;fs.mkdirSync(dir,{recursive:true});
- const load=(name,def)=>{try{return JSON.parse(fs.readFileSync(path.join(dir,name),'utf8'));}catch(e){if(e.code==='ENOENT')return def;throw new Error('Cannot read '+name+': '+e.message);}};
+ const load=(name,def)=>{try{return JSON.parse(fs.readFileSync(path.join(dir,name),'utf8'));}catch(e){if(e.code==='ENOENT')return def;return def;}};
  const save=(name,data)=>{const p=path.join(dir,name);fs.writeFileSync(p+'.tmp',JSON.stringify(data,null,2),{mode:0o600});fs.renameSync(p+'.tmp',p);};
+ const saveCompact=(name,data)=>{const p=path.join(dir,name);fs.writeFileSync(p+'.tmp',JSON.stringify(data),{mode:0o600});fs.renameSync(p+'.tmp',p);};
+
  let settings=Object.assign({},C.DEFAULTS,load('settings.json',{}));
  let publisherMemory=Object.assign(Object.create(null),load('publisher-memory.json',{}));
+ let scanIndex=Object.assign(Object.create(null),load('scan-index.json',{}));
  const localGcd=createLocalGcd(settings.gcdDbPath||'');
- const coverCache=new Map();
- const COVER_CACHE_MAX=250;
 
- function getCachedCover(filePath) {
-  const st=fs.statSync(filePath);
-  const ck=key(filePath)+'|'+st.mtimeMs+'|'+st.size;
+ // Byte-budgeted LRU cover cache (default 2.5 GB, configurable via COVER_CACHE_MB)
+ const coverCacheMb=Math.max(32,Number(opts.coverCacheMb||process.env.COVER_CACHE_MB||2560)||2560);
+ const COVER_CACHE_MAX_BYTES=coverCacheMb*1024*1024;
+ const coverCache=new Map();
+ let coverCacheBytes=0;
+ let closed=false;
+ let prewarmGen=0;
+
+ const scanWorkers=Math.max(1,Math.min(32,Number(opts.scanWorkers||process.env.SCAN_WORKERS||8)||8));
+
+ function evictCoversIfNeeded(incomingBytes) {
+  while(coverCache.size>0&&coverCacheBytes+incomingBytes>COVER_CACHE_MAX_BYTES) {
+   const oldestKey=coverCache.keys().next().value;
+   const oldestVal=coverCache.get(oldestKey);
+   coverCache.delete(oldestKey);
+   if(oldestVal&&oldestVal.bytes)coverCacheBytes=Math.max(0,coverCacheBytes-oldestVal.bytes);
+  }
+ }
+
+ function getCachedCoverSync(filePath,sizeMode='card',stObj) {
+  let st=stObj;
+  if(!st) {
+   try{st=fs.statSync(filePath);}catch{return null;}
+  }
+  const ck=key(filePath)+'|'+sizeMode+'|'+st.mtimeMs+'|'+st.size;
   if(coverCache.has(ck)) {
    const v=coverCache.get(ck);
    coverCache.delete(ck);coverCache.set(ck,v);
-   return Promise.resolve(v);
+   return v;
   }
-  return extractCover(filePath,{
+  return null;
+ }
+
+ async function getCachedCover(filePath,sizeMode='card') {
+  const mode=sizeMode==='full'?'full':'card';
+  const st=fs.statSync(filePath);
+  const ck=key(filePath)+'|'+mode+'|'+st.mtimeMs+'|'+st.size;
+  if(coverCache.has(ck)) {
+   const v=coverCache.get(ck);
+   coverCache.delete(ck);coverCache.set(ck,v);
+   return v;
+  }
+  const maxWidth=mode==='full'?1600:760;
+  const quality=mode==='full'?90:84;
+  const info=await extractCover(filePath,{
    commands:opts.archiveOptions&&opts.archiveOptions.commands,
-   resize:opts.resizeCover
-  }).then(info=>{
-   if(coverCache.size>=COVER_CACHE_MAX)coverCache.delete(coverCache.keys().next().value);
-   coverCache.set(ck,info);
-   return info;
+   resize:opts.resizeCover,
+   maxWidth,
+   quality
   });
+  const bytes=info&&info.buffer?info.buffer.length:0;
+  const etag='"'+crypto.createHash('sha1').update(ck).digest('hex').slice(0,16)+'"';
+  const entry=Object.assign({},info,{etag,bytes,mtimeMs:st.mtimeMs,size:st.size});
+  if(bytes<=COVER_CACHE_MAX_BYTES) {
+   evictCoversIfNeeded(bytes);
+   coverCache.set(ck,entry);
+   coverCacheBytes+=bytes;
+  }
+  return entry;
+ }
+
+ function prewarmConflictCovers(conflictRows) {
+  if(closed||!conflictRows||!conflictRows.length)return;
+  const myGen=++prewarmGen;
+  const list=conflictRows.slice(0,400); // cap single prewarm wave
+  let idx=0;
+  const workers=Math.min(4,list.length);
+  const runWorker=async()=>{
+   while(!closed&&myGen===prewarmGen&&idx<list.length) {
+    const r=list[idx++];
+    try {
+     if(!exists(r.path))continue;
+     const hit=getCachedCoverSync(r.path,'card',{mtimeMs:r.mtimeMs||0,size:r.size||0});
+     if(!hit)await getCachedCover(r.path,'card');
+    }catch{}
+   }
+  };
+  for(let i=0;i<workers;i++)setImmediate(()=>{ runWorker().catch(()=>{}); });
  }
 
  function savedPublisher(series) {
@@ -189,59 +253,52 @@ function createHost(opts) {
  }
  let remembered=load('metadata.json',{});
  let history=load('undo.json',[]);
- let rows=[],nextId=1,root='',lastPaths=[],busy=false,cancel=false;
  const cacheFile=opts.cacheFile||path.join(dir,'lookup-cache.json');
- const lookup=createLookup(opts.fetch||globalThis.fetch,{
-   cacheFile,persist:settings.saveLookupCache!==false,
-   paceMs:opts.paceMs!==undefined?opts.paceMs:200,
-   retryMs:opts.retryMs,sleep:opts.sleep
- });
- let currentProgress=null;
- const progress=p=>{currentProgress=p;if(opts.progress)opts.progress(p);};
- function beginLookup() {
-   lookup.begin({
-     notify:notice=>{if(currentProgress&&currentProgress.type==='lookup')progress(Object.assign({},currentProgress,{notice}));},
-     cancelled:()=>cancel
-   });
- }
+ const lookup=createLookup(opts.fetch,{cacheFile,persist:settings.saveLookupCache,paceMs:opts.paceMs});
+ let rows=[],root='',lastPaths=[],nextId=1,busy=false,cancel=false;
+ const progress=opts.progress||(()=>{});
+
  function cacheInfo() {
-   let bytes=0;try{bytes=fs.statSync(cacheFile).size;}catch(e){if(e.code!=='ENOENT')throw e;}
-   return {bytes,enabled:settings.saveLookupCache!==false};
+  let bytes=0,entries=0;
+  try{
+   const st=fs.statSync(cacheFile);
+   bytes=st.size;
+   const raw=JSON.parse(fs.readFileSync(cacheFile,'utf8'));
+   if(raw&&Array.isArray(raw.entries))entries=raw.entries.length;
+   else if(raw&&typeof raw==='object')entries=Object.keys(raw).length;
+  }catch{}
+  return {bytes,entries,enabled:!!settings.saveLookupCache};
  }
- function validateSettings(input) {
-   const s=Object.assign({},settings,input);
-   s.template=String(s.template||'').trim();
-   if(!s.template)throw new Error('Enter a filename template.');
-   const tokens=[...s.template.matchAll(/\{([^{}]*)\}/g)].map(m=>m[1]);
-   if(!tokens.length||tokens.some(t=>!C.VALID_TOKENS.includes(t)))throw new Error('Use at least one valid filename token.');
-   if(/[{}]/.test(s.template.replace(/\{[^{}]*\}/g,'')))throw new Error('The filename template contains an unmatched brace.');
-   s.padding=Number(s.padding);
-   if(!Number.isInteger(s.padding)||s.padding<1||s.padding>6)throw new Error('Issue padding must be between 1 and 6 digits.');
-   if(!['YYYY-MM-DD','YYYY'].includes(s.dateFormat))throw new Error('Invalid date format.');
-   if(!['store_date','cover_date'].includes(s.dateSource))throw new Error('Invalid publication date preference.');
-   for(const f of ['recursive','online','allowIncomplete','saveLookupCache','writeComicInfo','removeEmptyFolders'])s[f]=!!s[f];
-   s.metronUser=String(s.metronUser||'').trim();
-   s.metronPassword=String(s.metronPassword||'');
-   s.comicVineKey=String(s.comicVineKey||'').trim();
-   s.outputDir=String(s.outputDir||'').trim();
-   s.unknownPublisherFolder=String(s.unknownPublisherFolder||'_Unknown Publisher').trim()||'_Unknown Publisher';
-   s.unknownYearFolder=String(s.unknownYearFolder||'_Unknown Year').trim()||'_Unknown Year';
-   s.unknownDecadeFolder=String(s.unknownDecadeFolder||'_Unknown Decade').trim()||'_Unknown Decade';
-   s.gcdDbPath=String(s.gcdDbPath||'').trim();
-   return s;
+ function beginLookup(){lookup.begin(()=>cancel);}
+ function validateSettings(a) {
+   const next=Object.assign({},settings,a);
+   const pad=Number(next.padding);
+   if(!Number.isInteger(pad)||pad<1||pad>6)throw new Error('Issue padding must be between 1 and 6 digits.');
+   if(!['YYYY-MM-DD','YYYY-MM','YYYY'].includes(next.dateFormat))throw new Error('Invalid date format.');
+   if(!['store_date','cover_date','on_sale'].includes(next.dateSource))throw new Error('Invalid date preference.');
+   if(!String(next.template||'').trim())throw new Error('Enter a filename template.');
+   next.padding=pad;
+   next.recursive=!!next.recursive;next.online=!!next.online;next.allowIncomplete=!!next.allowIncomplete;next.writeComicInfo=!!next.writeComicInfo;next.saveLookupCache=!!next.saveLookupCache;
+   next.removeEmptyFolders=!!next.removeEmptyFolders;
+   next.comicVineKey=String(next.comicVineKey||'').trim();
+   next.metronUser=String(next.metronUser||'').trim();
+   next.metronPassword=String(next.metronPassword||'').trim();
+   next.outputDir=String(next.outputDir||'').trim();
+   next.gcdDbPath=String(next.gcdDbPath||'').trim();
+   return next;
  }
  function computeTarget(r) {
    const ext=path.extname(r.path);
    const rendered=C.renderPath(r.meta,settings,ext);
    let target,proposed,proposedFolder='';
-   if(rendered.absolutePrefix) {
-     target=path.resolve(rendered.displayPath);
-     proposed=rendered.displayPath;
+   if(!rendered.filename) {
+     target=r.path;
+     proposed=path.basename(r.path);
      proposedFolder=path.dirname(target);
    } else if(rendered.hasFolders||settings.outputDir) {
      const baseDir=settings.outputDir?normalizeInput(settings.outputDir):(root||path.dirname(r.path));
      target=path.join(baseDir,...rendered.folders,rendered.filename);
-     if(key(path.dirname(target))===key(path.dirname(r.path))) {
+     if(ciKey(path.dirname(target))===ciKey(path.dirname(r.path))) {
        proposed=rendered.filename;
        proposedFolder='';
      } else {
@@ -260,11 +317,13 @@ function createHost(opts) {
    const result=rows.map(r=>{
      const name=path.basename(r.path);
      const t=computeTarget(r);
-     const k=key(t.target);
+     const k=ciKey(t.target);
      counts.set(k,(counts.get(k)||0)+1);
      return Object.assign({},r,{
        meta:Object.assign({},r.meta),
        name,
+       size:Number(r.size)||0,
+       mtimeMs:Number(r.mtimeMs)||0,
        proposed:t.proposed,
        proposedFolder:t.proposedFolder,
        proposedName:t.proposedName,
@@ -280,7 +339,7 @@ function createHost(opts) {
      }
      const list=listings.get(d);
      r.detail='';
-     const sameLocation=key(r.path)===key(r.target)&&path.basename(r.path)===path.basename(r.target);
+     const sameLocation=ciKey(r.path)===ciKey(r.target)&&path.basename(r.path)===path.basename(r.target);
      if(list===null){r.status='Conflict';r.detail='The folder is unavailable.';}
      else if(counts.get(r.conflictKey)>1||conflictOnDisk(r.path,r.target,list)){r.status='Conflict';r.detail=counts.get(r.conflictKey)>1?'Multiple files would get the same name.':'A file with this name already exists.';}
      else if(sameLocation)r.status='Unchanged';
@@ -296,6 +355,7 @@ function createHost(opts) {
      lookupCache:cacheInfo(),
      gcdStatus:localGcd.status(),
      publisherMemoryCount:Object.keys(publisherMemory).length,
+     coverCacheStats:{entries:coverCache.size,bytes:coverCacheBytes,maxBytes:COVER_CACHE_MAX_BYTES},
      root,
      canUndo:history.some(b=>b.items.length),
      undoCount:history.length
@@ -305,6 +365,25 @@ function createHost(opts) {
    if(r.source==='Manual'||r.manual)remembered[key(r.path)]={meta:r.meta,source:r.source};
  }
  function persistMemory(){save('metadata.json',remembered);}
+ function persistScanIndex() {
+   try {
+     const keys=Object.keys(scanIndex);
+     if(keys.length>200000) {
+       const pruned=Object.create(null);
+       for(const k of keys.slice(keys.length-150000))pruned[k]=scanIndex[k];
+       scanIndex=pruned;
+     }
+     saveCompact('scan-index.json',scanIndex);
+   }catch{}
+ }
+ function refreshRowStat(r) {
+   try {
+     const st=fs.statSync(r.path);
+     r.size=st.size;
+     r.mtimeMs=st.mtimeMs;
+   }catch{}
+ }
+
  async function scan(a={}) {
    let paths=a.paths;
    if(!paths) {
@@ -323,36 +402,81 @@ function createHost(opts) {
      if(st.isSymbolicLink())return;
      if(st.isDirectory()) {
        let ents;try{ents=fs.readdirSync(p,{withFileTypes:true});}catch(e){if(explicit)throw e;warnings.push('Cannot read '+p);return;}
-       ents.sort((x,y)=>x.name.localeCompare(y.name,undefined,{numeric:true,sensitivity:'base'}));
        for(const e of ents) {
-         if(e.isSymbolicLink())continue;
-         if(e.isDirectory()){if(settings.recursive&&!SKIP.test(e.name)&&!e.name.startsWith('.'))walk(path.join(p,e.name),false);}
+         if(e.isSymbolicLink()||SKIP.test(e.name))continue;
+         if(e.isDirectory()){if(settings.recursive)walk(path.join(p,e.name),false);}
          else if(e.isFile()&&C.EXT.test(e.name)&&!e.name.startsWith('._'))walk(path.join(p,e.name),false);
        }
-     }else if(st.isFile()&&C.EXT.test(p)&&!seen.has(key(p))){seen.add(key(p));files.push(p);}
+     }else if(st.isFile()&&C.EXT.test(p)&&!seen.has(key(p))){seen.add(key(p));files.push({path:p,size:st.size,mtimeMs:st.mtimeMs});}
    };
    for(const p of paths)walk(p,true);
    if(!a.append)rows=[];
    lastPaths=a.append?[...new Set(lastPaths.concat(paths))]:paths;
    const existing=new Set(rows.map(r=>key(r.path)));
+   const todo=files.filter(f=>!existing.has(key(f.path)));
    cancel=false;
-   for(let i=0;i<files.length;i++) {
-     if(cancel)break;
-     const p=files[i];if(existing.has(key(p)))continue;
-     progress({type:'scan',current:i+1,total:files.length,name:path.basename(p)});
-     const e=await extract(p,opts.archiveOptions||{});
-     const mem=remembered[key(p)];
-     const local=localMetadata(p,e);
-     const meta=mem?Object.assign({},local.meta,mem.meta):local.meta;
-     const source=mem?(mem.source||'Manual'):local.source;
-     const row={id:nextId++,path:p,meta,source,warning:e.warning||'',manual:!!mem,xmlPublisher:local.xmlPublisher,error:''};
-     if(!mem&&local.publisherSource)row.publisherSource=local.publisherSource;
-     rows.push(row);
-   }
+
+   const extractedRows=new Array(todo.length);
+   let cursor=0,done=0,indexDirty=false,cacheHits=0;
+   const total=todo.length;
+   const workerCount=Math.min(scanWorkers,Math.max(1,total));
+
+   const worker=async()=>{
+     while(!cancel) {
+       const i=cursor++;
+       if(i>=total)break;
+       const item=todo[i];
+       const p=item.path;
+       const pk=key(p);
+       let e;
+       const cached=scanIndex[pk];
+       if(cached&&cached.size===item.size&&cached.mtimeMs===item.mtimeMs) {
+         e={meta:Object.assign({},cached.meta||{}),source:cached.source||'',warning:cached.warning||''};
+         cacheHits++;
+       } else {
+         e=await extract(p,opts.archiveOptions||{});
+         scanIndex[pk]={size:item.size,mtimeMs:item.mtimeMs,meta:e.meta||{},source:e.source||'',warning:e.warning||''};
+         indexDirty=true;
+       }
+       const mem=remembered[pk];
+       const local=localMetadata(p,e);
+       const meta=mem?Object.assign({},local.meta,mem.meta):local.meta;
+       const source=mem?(mem.source||'Manual'):local.source;
+       const row={
+         id:nextId++,
+         path:p,
+         size:item.size,
+         mtimeMs:item.mtimeMs,
+         meta,
+         source,
+         warning:e.warning||'',
+         manual:!!mem,
+         xmlPublisher:local.xmlPublisher,
+         error:''
+       };
+       if(!mem&&local.publisherSource)row.publisherSource=local.publisherSource;
+       extractedRows[i]=row;
+       done++;
+       if(done===total||done%10===0||total<=50) {
+         progress({type:'scan',current:done,total,name:path.basename(p)});
+       }
+       if(done%20===0)await new Promise(res=>setImmediate(res));
+     }
+   };
+
+   await Promise.all(Array.from({length:workerCount},()=>worker()));
+   for(const r of extractedRows)if(r)rows.push(r);
+   if(indexDirty)persistScanIndex();
+
    let lookupInfo={matched:0,lookupErrors:[]};
    if(settings.online&&!cancel)lookupInfo=await doLookup(rows.filter(r=>!r.manual&&(!r.meta.publisher||!r.meta.date)).map(r=>r.id),true);
-   return Object.assign(view(),{warnings,cancelled:cancel,matched:lookupInfo.matched,lookupErrors:lookupInfo.lookupErrors});
+   const st=view();
+   // Pre-warm conflict covers in background without blocking scan response
+   const conflictRows=st.rows.filter(r=>r.status==='Conflict');
+   if(conflictRows.length)prewarmConflictCovers(conflictRows);
+   return Object.assign(st,{warnings,cancelled:cancel,matched:lookupInfo.matched,lookupErrors:lookupInfo.lookupErrors,scanIndexHits:cacheHits});
  }
+
  function getRow(id){const r=rows.find(x=>x.id===Number(id));if(!r)throw new Error('This comic is no longer in the list.');return r;}
  function seriesGroup(meta) {
    const series=String(meta.series||'');
@@ -385,7 +509,6 @@ function createHost(opts) {
     outer: for(const [k,group] of groups) {
      if(cancel)break;
      const remaining=[];
-     // Step 1: Query Local GCD SQLite first (instant, zero rate limits).
      for(const r of group) {
        if(cancel)break outer;
        const saved=savedPublisher(r.meta.series);
@@ -443,7 +566,10 @@ function createHost(opts) {
      lookup.end();
      persistMemory();
    }
-   return Object.assign(view(),{matched,lookupErrors:[...errors],cancelled:cancel});
+   const st=view();
+   const conflictRows=st.rows.filter(r=>r.status==='Conflict');
+   if(conflictRows.length)prewarmConflictCovers(conflictRows);
+   return Object.assign(st,{matched,lookupErrors:[...errors],cancelled:cancel});
  }
  function cleanMeta(input) {
    const out={};
@@ -457,6 +583,7 @@ function createHost(opts) {
  function transferMemory(from,to) {
    lastPaths=lastPaths.map(p=>key(p)===key(from)?to:p);
    if(remembered[key(from)]){remembered[key(to)]=remembered[key(from)];delete remembered[key(from)];}
+   if(scanIndex[key(from)]){scanIndex[key(to)]=scanIndex[key(from)];delete scanIndex[key(from)];}
  }
  function identity(p){const st=fs.statSync(p);return {size:st.size,ino:st.ino,mtimeMs:st.mtimeMs};}
 
@@ -484,39 +611,40 @@ function createHost(opts) {
    };
  }
 
- async function buildConflictGroups() {
+ // Fast non-blocking conflict group builder (<50ms): NEVER extracts covers synchronously!
+ function buildConflictGroups() {
    const st=view();
    const map=new Map();
+   const allConflictRows=[];
    for(const r of st.rows) {
      if(r.status!=='Conflict')continue;
+     allConflictRows.push(r);
      if(!map.has(r.conflictKey))map.set(r.conflictKey,{conflictKey:r.conflictKey,target:r.target,proposed:r.proposed,detail:r.detail,rows:[]});
      map.get(r.conflictKey).rows.push(r);
    }
    const groups=[];
    for(const g of map.values()) {
-     const items=[];
-     for(const r of g.rows) {
-       let cov={dataUrl:'',pageCount:0,size:0,coverName:''};
-       try{cov=await getCachedCover(r.path);}catch{try{cov.size=fs.statSync(r.path).size;}catch{}}
-       items.push({
+     const items=g.rows.map(r=>{
+       const cached=getCachedCoverSync(r.path,'card',{mtimeMs:r.mtimeMs||0,size:r.size||0});
+       return {
          id:r.id,
          name:r.name,
          path:r.path,
-         proposed:r.proposed,
-         format:path.extname(r.path).toLowerCase(),
-         size:cov.size||0,
-         pageCount:cov.pageCount||0,
-         dataUrl:cov.dataUrl||'',
-         tags:C.detectVariantTags(r.name),
-         meta:r.meta,
-         source:r.source
-       });
+         size:r.size||(cached&&cached.size)||0,
+         mtimeMs:r.mtimeMs||0,
+         pageCount:(cached&&cached.pageCount)||0,
+         format:path.extname(r.name||'').toLowerCase(),
+         tags:C.detectVariantTags(r.name||'')
+       };
+     });
+     let diskFile=null;
+     if(items.length===1&&exists(g.target)&&ciKey(g.target)!==ciKey(items[0].path)) {
+       try {
+         const ds=fs.statSync(g.target);
+         diskFile={name:path.basename(g.target),path:g.target,size:ds.size};
+       }catch{}
      }
      const cls=classifyConflictGroup(items);
-     let diskFile=null;
-     if(items.length===1&&exists(g.target)&&key(g.target)!==key(items[0].path)) {
-       try{const dst=fs.statSync(g.target);diskFile={path:g.target,name:path.basename(g.target),size:dst.size};}catch{}
-     }
      groups.push({
        conflictKey:g.conflictKey,
        proposed:g.proposed,
@@ -529,6 +657,7 @@ function createHost(opts) {
        items
      });
    }
+   if(allConflictRows.length)prewarmConflictCovers(allConflictRows);
    return groups;
  }
 
@@ -539,7 +668,7 @@ function createHost(opts) {
  function removeDeletedRows(deletions) {
    const ids=new Set(deletions.map(d=>d.id));
    rows=rows.filter(r=>!ids.has(r.id));
-   for(const d of deletions)delete remembered[key(d.path)];
+   for(const d of deletions){delete remembered[key(d.path)];delete scanIndex[key(d.path)];}
  }
  async function deleteDuplicate(r) {
    if(!exists(r.path))throw new Error('This comic file no longer exists.');
@@ -577,13 +706,8 @@ function createHost(opts) {
  }
  function applyKeepBoth(groupRows,st,requestedKeep) {
    const items=groupRows.map(r=>{
-     let cov={size:0,pageCount:0};
-     try{
-       const cs=fs.statSync(r.path);cov.size=cs.size;
-       const cached=coverCache.get(key(r.path)+'|'+cs.mtimeMs+'|'+cs.size);
-       if(cached)cov=cached;
-     }catch{}
-     return {id:r.id,size:cov.size||0,pageCount:cov.pageCount||0,format:path.extname(r.path).toLowerCase(),tags:C.detectVariantTags(r.name)};
+     const cached=getCachedCoverSync(r.path,'card',{mtimeMs:r.mtimeMs||0,size:r.size||0});
+     return {id:r.id,size:r.size||0,pageCount:(cached&&cached.pageCount)||0,format:path.extname(r.path).toLowerCase(),tags:C.detectVariantTags(r.name)};
    });
    const requested=requestedKeep?Number(requestedKeep):null;
    const keepId=requested&&groupRows.some(r=>r.id===requested)?requested:classifyConflictGroup(items).suggestedKeepId;
@@ -609,7 +733,7 @@ function createHost(opts) {
        const t=computeTarget(Object.assign({},live,{meta:Object.assign({},live.meta,{suffix})}));
        const d=path.dirname(t.target);
        if(!listings.has(d)){try{listings.set(d,fs.readdirSync(d));}catch{listings.set(d,[]);}}
-       const k=key(t.target);
+       const k=ciKey(t.target);
        if(!reserved.has(k)&&!conflictOnDisk(live.path,t.target,listings.get(d))){reserved.add(k);break;}
        suffix=pickSuffix([]);
      }
@@ -622,6 +746,7 @@ function createHost(opts) {
  }
  const M={
    state(){return view();},
+   settings(){return {settings:Object.assign({},settings),gcdStatus:localGcd.status()};},
    filePath(a){const r=getRow(a.id);if(!exists(r.path))throw new Error('This comic file no longer exists.');return r.path;},
    async pickFolder(){const p=await opts.pickFolder();return p?scan({root:p}):view();},
    async pickOutputFolder(){const p=opts.pickOutputFolder?await opts.pickOutputFolder():await opts.pickFolder();return {path:p||''};},
@@ -661,21 +786,28 @@ function createHost(opts) {
    async cover(a) {
      const r=getRow(a.id);
      if(!exists(r.path))throw new Error('This comic file no longer exists.');
-     const info=await getCachedCover(r.path);
+     const sizeMode=a.size==='full'?'full':'card';
+     const info=await getCachedCover(r.path,sizeMode);
      return {
        id:r.id,
        name:path.basename(r.path),
+       buffer:info.buffer||null,
        dataUrl:info.dataUrl||'',
        mimeType:info.mimeType||'',
+       etag:info.etag||'',
+       mtimeMs:info.mtimeMs||r.mtimeMs||0,
        pageCount:info.pageCount||0,
-       size:info.size||0,
+       size:info.size||r.size||0,
        coverName:info.coverName||'',
        format:path.extname(r.path).toLowerCase(),
        tags:C.detectVariantTags(path.basename(r.path))
      };
    },
-   async conflictDetails() {
-     return {groups:await buildConflictGroups()};
+   conflictDetails() {
+     return {groups:buildConflictGroups()};
+   },
+   conflicts() {
+     return {groups:buildConflictGroups()};
    },
    async trashConflict(a) {
      const r=getRow(a.id);
@@ -708,12 +840,10 @@ function createHost(opts) {
          const candidates=available.length?available:group;
          let keepId=candidates[0].id;
          if(candidates.length>1) {
-           const items=[];
-           for(const r of candidates) {
-             let cov={size:0,pageCount:0};
-             try{cov=await getCachedCover(r.path);}catch{try{cov.size=fs.statSync(r.path).size;}catch{}}
-             items.push({id:r.id,size:cov.size||0,pageCount:cov.pageCount||0,format:path.extname(r.path).toLowerCase(),tags:C.detectVariantTags(r.name)});
-           }
+           const items=candidates.map(r=>{
+             const cov=getCachedCoverSync(r.path,'card',{mtimeMs:r.mtimeMs||0,size:r.size||0});
+             return {id:r.id,size:r.size||0,pageCount:(cov&&cov.pageCount)||0,format:path.extname(r.path).toLowerCase(),tags:C.detectVariantTags(r.name)};
+           });
            const suggested=classifyConflictGroup(items).suggestedKeepId;
            if(candidates.some(r=>r.id===suggested))keepId=suggested;
          }
@@ -895,14 +1025,19 @@ function createHost(opts) {
      persistMemory();recordPublishers(entries,ids);
      return Object.assign(view(),{updated:items.length,datesUpdated:Object.keys(fetched.dates).length,datesMissing:fetched.missing.length});
    },
-   reset(a) {
-     const r=getRow(a.id);delete remembered[key(r.path)];persistMemory();
-     return extract(r.path,opts.archiveOptions||{}).then(e=>{
+   async reset(a) {
+     const idList=Array.isArray(a.ids)&&a.ids.length?a.ids.map(Number):[Number(a.id)];
+     for(const id of idList) {
+       const r=getRow(id);
+       delete remembered[key(r.path)];
+       const e=await extract(r.path,opts.archiveOptions||{});
        const local=localMetadata(r.path,e);
        r.meta=local.meta;r.source=local.source;r.manual=false;r.error='';r.xmlPublisher=local.xmlPublisher;
+       refreshRowStat(r);
        if(local.publisherSource)r.publisherSource=local.publisherSource;else delete r.publisherSource;
-       return view();
-     });
+     }
+     persistMemory();
+     return view();
    },
    async clearPublisherMemory() {
      save('publisher-memory.json',{});
@@ -922,7 +1057,7 @@ function createHost(opts) {
      const batch={time:new Date().toISOString(),items:[]};
      const errors=[],metadataWarnings=[],sourceDirs=new Set();
      let metadataWritten=0,done=0;
-     // Validate ONCE upfront instead of calling view() inside the loop (fixes O(N^2) bottleneck).
+     cancel=false;
      const initial=view();
      const targets=initial.rows.filter(r=>ids.has(r.id));
      const reserved=new Set();
@@ -932,7 +1067,7 @@ function createHost(opts) {
        try {
          if(!r.canRename)throw new Error(r.detail||r.status);
          if(a.expected&&a.expected[r.id]!==undefined&&a.expected[r.id]!==r.proposed)throw new Error('The preview changed. Review the proposed filename and try again.');
-         const tk=key(r.target);
+         const tk=ciKey(r.target);
          if(reserved.has(tk))throw new Error('Multiple files would get the same name.');
          reserved.add(tk);
          tasks.push({r,live,from:r.path,to:r.target});
@@ -940,7 +1075,6 @@ function createHost(opts) {
          live.error=e.message;errors.push({name:path.basename(live.path),error:e.message});
        }
      }
-     // Pre-create unique destination directories once before parallel moves.
      const destDirs=new Set(tasks.map(t=>path.dirname(t.to)));
      for(const d of destDirs){if(!exists(d))fs.mkdirSync(d,{recursive:true});}
 
@@ -948,7 +1082,7 @@ function createHost(opts) {
      const CONCURRENCY=Math.min(8,Math.max(1,total));
      let cursor=0;
      const worker=async()=>{
-       while(cursor<tasks.length) {
+       while(!cancel&&cursor<tasks.length) {
          const idx=cursor++;
          const {r,live,from,to}=tasks[idx];
          let item=null;
@@ -960,11 +1094,12 @@ function createHost(opts) {
            batch.items.push(item);
            live.path=to;live.error='';live.renamedInSession=true;
            transferMemory(from,to);
-           if(key(path.dirname(from))!==key(path.dirname(to)))sourceDirs.add(path.dirname(from));
+           refreshRowStat(live);
+           if(ciKey(path.dirname(from))!==ciKey(path.dirname(to)))sourceDirs.add(path.dirname(from));
            if(settings.writeComicInfo&&/\.cbz$/i.test(to)) {
              try {
                const written=writeComicInfo(to,live.meta);
-               if(written.written){item.identity=identity(to);metadataWritten++;}
+               if(written.written){item.identity=identity(to);refreshRowStat(live);metadataWritten++;}
              }catch(e){metadataWarnings.push(path.basename(to)+': '+e.message);}
            }
          }catch(e) {
@@ -975,12 +1110,10 @@ function createHost(opts) {
          if(done===total||done%4===0||total<=20) {
            progress({type:'rename',current:done,total,name:path.basename(to)});
          }
-         // Periodic checkpoint every 100 files for crash safety on huge batches.
          if(done%100===0&&batch.items.length) {
            if(!history.includes(batch))history.push(batch);
            save('undo.json',history);persistMemory();
          }
-         // Yield briefly so IPC progress events flush to renderer.
          if(done%8===0)await new Promise(res=>setImmediate(res));
        }
      };
@@ -989,11 +1122,12 @@ function createHost(opts) {
        if(!history.includes(batch))history.push(batch);
        save('undo.json',history);
        persistMemory();
+       persistScanIndex();
      }
      if(settings.removeEmptyFolders&&sourceDirs.size) {
        cleanupEmptyDirs([...sourceDirs],[root,settings.outputDir?normalizeInput(settings.outputDir):'']);
      }
-     return Object.assign(view(),{renamed:batch.items.length,errors,metadataWritten,metadataWarnings});
+     return Object.assign(view(),{renamed:batch.items.length,errors,metadataWritten,metadataWarnings,cancelled:cancel});
    },
    undo() {
      const batch=history[history.length-1];
@@ -1006,21 +1140,23 @@ function createHost(opts) {
          const st=identity(item.to);
          if(st.size!==item.identity.size||(item.identity.ino&&st.ino&&st.ino!==item.identity.ino))throw new Error('The renamed file has changed since this batch.');
          safeMove(item.to,item.from);
-         if(key(path.dirname(item.to))!==key(path.dirname(item.from)))emptiedDirs.add(path.dirname(item.to));
+         if(ciKey(path.dirname(item.to))!==ciKey(path.dirname(item.from)))emptiedDirs.add(path.dirname(item.to));
          transferMemory(item.to,item.from);
-         const r=rows.find(x=>key(x.path)===key(item.to));if(r){r.path=item.from;r.error='';r.renamedInSession=false;}
+         const r=rows.find(x=>key(x.path)===key(item.to));
+         if(r){r.path=item.from;r.error='';r.renamedInSession=false;refreshRowStat(r);}
          restored++;
        }catch(e){remaining.unshift(item);errors.push({name:path.basename(item.to),error:e.message});}
      }
      if(remaining.length)batch.items=remaining;else history.pop();
-     save('undo.json',history);persistMemory();
+     save('undo.json',history);persistMemory();persistScanIndex();
      if(emptiedDirs.size) {
        cleanupEmptyDirs([...emptiedDirs],[root,settings.outputDir?normalizeInput(settings.outputDir):'']);
      }
      return Object.assign(view(),{restored,errors});
    }
  };
- const READ_ONLY=new Set(['cover','cacheInfo','gcdStatus','filePath']);
+
+ const READ_ONLY=new Set(['state','settings','cacheInfo','conflicts','conflictDetails','cover','gcdStatus','filePath']);
  return {
    async call(method,args={}) {
      if(method==='cancel'){cancel=true;return true;}
@@ -1031,7 +1167,7 @@ function createHost(opts) {
      try{return await M[method](args);}finally{busy=false;}
    },
    isBusy(){return busy;},
-   close(){localGcd.close();}
+   close(){closed=true;prewarmGen++;localGcd.close();}
  };
 }
 module.exports={createHost,safeMove,normalizeInput,cleanupEmptyDirs};

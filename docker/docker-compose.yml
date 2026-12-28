@@ -11,6 +11,9 @@ services:
       - UMASK=000
       - PORT=8787
       - TZ=America/Denver
+      - NODE_OPTIONS=--max-old-space-size=8192
+      - SCAN_WORKERS=8
+      - COVER_CACHE_MB=2560
     volumes:
       - /mnt/user/Comics:/comics
       - /mnt/user/appdata/comic-renamer:/config

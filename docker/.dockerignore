@@ -2,5 +2,10 @@ node_modules
 test
 screenshots
 *.log
+*.db
+*.sqlite
+*.sqlite3
+*.zip
+*.tar.gz
 .git
 .DS_Store
