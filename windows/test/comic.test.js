@@ -121,14 +121,14 @@ test('Comic Vine searches volumes and issues and prefers requested publication d
  const calls=[];
  const lookup=createLookup(async url=>{
   const u=new URL(url);calls.push(u);
-  const results=u.pathname.includes('/search/')?[{id:10,name:'Batman',start_year:'2016',publisher:{name:'DC Comics'}}]:
+  const results=u.pathname.includes('/search/')||u.pathname.includes('/volumes/')?[{id:10,name:'Batman',start_year:'2016',publisher:{name:'DC Comics'}}]:
    [{id:20,name:'I Am Gotham',issue_number:'1',cover_date:'2016-08-01',store_date:'2016-06-15',volume:{id:10}}];
   return {ok:true,json:async()=>({status_code:1,results})};
  });
  const settings=Object.assign({},C.DEFAULTS,{comicVineKey:'test-key'});
  let r=await lookup.search({series:'Batman',issue:'001',date:'2016'},settings);
  assert.equal(r.results[0].meta.date,'2016-06-15');assert.equal(r.results[0].meta.publisher,'DC Comics');
- assert.equal(calls[1].searchParams.get('filter'),'volume:10,issue_number:1');
+ assert.equal(calls.find(u=>u.pathname.includes('/issues/')).searchParams.get('filter'),'volume:10,issue_number:1');
  r=await lookup.search({series:'Batman',issue:'1'},Object.assign({},settings,{dateSource:'cover_date'}));
  assert.equal(r.results[0].meta.date,'2016-08-01');
 });
