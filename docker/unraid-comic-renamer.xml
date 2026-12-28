@@ -8,7 +8,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/drew121176-lfetterolf/comic-renamer</Support>
   <Project>https://github.com/drew121176-lfetterolf/comic-renamer</Project>
-  <Overview>Comic Renamer v1.2.0 server and Web UI for Unraid. Scans with parallel workers and a persisted scan index, maps local comics.org GCD SQLite into RAM, compares duplicate/variant conflicts side-by-side with high-res zoomable cover images, and renames/organizes comic libraries. Also pairs with the Comic Renamer Android app in Remote (Unraid Docker) mode.</Overview>
+  <Overview>Comic Renamer v1.3.0 server and Web UI for Unraid. Scans with parallel workers and a persisted scan index, maps local comics.org GCD SQLite into RAM, compares duplicate/variant conflicts side-by-side with high-res zoomable cover images, and renames/organizes comic libraries. Also pairs with the Comic Renamer Android app in Remote (Unraid Docker) mode.</Overview>
   <Category>MediaApp:Books Tools:</Category>
   <WebUI>http://[IP]:[PORT:8787]/</WebUI>
   <Icon>https://raw.githubusercontent.com/drew121176-lfetterolf/comic-renamer/main/docker/public/logo.png</Icon>

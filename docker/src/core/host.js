@@ -5,6 +5,8 @@ const {extract,extractCover}=require('./archive');
 const {writeComicInfo}=require('./comicinfo-writer');
 const {createLookup,mergeOnline}=require('./lookup');
 const {verifyGcdDb,extractGcdZip,createLocalGcd}=require('./gcd-local');
+const visualDup=require('./visual-dup');
+const coverOcr=require('./cover-ocr');
 const DELETED_DIR='_Deleted_Duplicates';
 const SKIP=/^(\$RECYCLE\.BIN|System Volume Information|@eaDir|#recycle|#snapshot|\.Trash.*|\.recycle|_Deleted_Duplicates)$/i;
 const key=p=>{const r=path.resolve(p);return process.platform==='win32'?r.toLowerCase():r;};
@@ -285,6 +287,9 @@ function createHost(opts) {
    next.metronPassword=String(next.metronPassword||'').trim();
    next.outputDir=String(next.outputDir||'').trim();
    next.gcdDbPath=String(next.gcdDbPath||'').trim();
+   if(!['off','cpu','gpu'].includes(next.coverOcrEngine))next.coverOcrEngine='cpu';
+   next.visualDuplicatesEnabled=next.visualDuplicatesEnabled!==false;
+   if(!['strict','normal','loose'].includes(next.visualDuplicateSensitivity))next.visualDuplicateSensitivity='normal';
    return next;
  }
  function computeTarget(r) {
@@ -435,7 +440,7 @@ function createHost(opts) {
          cacheHits++;
        } else {
          e=await extract(p,opts.archiveOptions||{});
-         scanIndex[pk]={size:item.size,mtimeMs:item.mtimeMs,meta:e.meta||{},source:e.source||'',warning:e.warning||''};
+         scanIndex[pk]={size:item.size,mtimeMs:item.mtimeMs,meta:e.meta||{},source:e.source||'',warning:e.warning||'',coverHash:'',coverWidth:0,coverHeight:0,coverPageCount:0};
          indexDirty=true;
        }
        const mem=remembered[pk];
@@ -661,6 +666,39 @@ function createHost(opts) {
    return groups;
  }
 
+ function buildVisualDuplicateGroups(sensitivityOverride) {
+   const sensitivity=sensitivityOverride||settings.visualDuplicateSensitivity||'normal';
+   const items=[];
+   for(const r of rows) {
+     const sc=scanIndex[key(r.path)];
+     if(!sc||!sc.coverHash||sc.size!==r.size||sc.mtimeMs!==r.mtimeMs)continue;
+     const cov=getCachedCoverSync(r.path,'card',{mtimeMs:r.mtimeMs||0,size:r.size||0});
+     items.push({
+       id:r.id,
+       name:path.basename(r.path),
+       path:r.path,
+       size:r.size||0,
+       mtimeMs:r.mtimeMs||0,
+       format:path.extname(r.path).toLowerCase(),
+       pageCount:(cov&&cov.pageCount)||sc.coverPageCount||0,
+       hash:sc.coverHash,
+       width:sc.coverWidth||0,
+       height:sc.coverHeight||0,
+       series:r.meta.series||'',
+       issue:r.meta.issue||'',
+       publisher:r.meta.publisher||'',
+       tags:C.detectVariantTags(path.basename(r.path))
+     });
+   }
+   const groups=visualDup.groupVisualDuplicates(items,sensitivity);
+   return {
+     groups,
+     hashedCount:items.length,
+     totalRows:rows.length,
+     sensitivity,
+     enabled:!!settings.visualDuplicatesEnabled
+   };
+ }
  function resolvedIds(group) {
    const ids=new Set(group.map(r=>r.id));
    return rows.filter(r=>ids.has(r.id)).map(r=>r.id);
@@ -1129,6 +1167,229 @@ function createHost(opts) {
      }
      return Object.assign(view(),{renamed:batch.items.length,errors,metadataWritten,metadataWarnings,cancelled:cancel});
    },
+   async gpuStatus() {
+     return await coverOcr.detectGpuStatus(settings.coverOcrEngine||'cpu');
+   },
+   visualDuplicates(a={}) {
+     return buildVisualDuplicateGroups(a&&a.sensitivity);
+   },
+   async findVisualDuplicates(a={}) {
+     cancel=false;
+     const total=rows.length;
+     let done=0,newlyHashed=0,cacheHits=0,indexDirty=false;
+     const todo=[];
+     for(const r of rows) {
+       const pk=key(r.path);
+       const sc=scanIndex[pk];
+       if(sc&&sc.coverHash&&sc.size===r.size&&sc.mtimeMs===r.mtimeMs) {
+         cacheHits++;
+         done++;
+       } else {
+         todo.push(r);
+       }
+     }
+     if(opts.onProgress)opts.onProgress({type:'visual-duplicates',current:done,total,name:''});
+     let cursor=0;
+     const workerCount=Math.min(Math.max(1,scanWorkers),Math.max(1,todo.length));
+     const worker=async()=>{
+       while(!cancel) {
+         const i=cursor++;
+         if(i>=todo.length)break;
+         const r=todo[i];
+         const pk=key(r.path);
+         try {
+           if(exists(r.path)) {
+             const cov=await getCachedCover(r.path,'card');
+             if(cov&&cov.buffer&&cov.buffer.length) {
+               const res=await visualDup.computeCoverHash(cov.buffer,cov.mimeType);
+               const prev=scanIndex[pk]||{size:r.size,mtimeMs:r.mtimeMs,meta:r.meta||{},source:r.source||'',warning:r.warning||''};
+               scanIndex[pk]=Object.assign({},prev,{
+                 size:r.size,
+                 mtimeMs:r.mtimeMs,
+                 coverHash:res.hash,
+                 coverWidth:res.width||0,
+                 coverHeight:res.height||0,
+                 coverPageCount:cov.pageCount||0
+               });
+               newlyHashed++;
+               indexDirty=true;
+             }
+           }
+         }catch{}
+         done++;
+         if(opts.onProgress)opts.onProgress({type:'visual-duplicates',current:done,total,name:path.basename(r.path)});
+       }
+     };
+     await Promise.all(Array.from({length:workerCount},()=>worker()));
+     if(indexDirty)persistScanIndex();
+     const res=buildVisualDuplicateGroups(a&&a.sensitivity);
+     return Object.assign(res,{newlyHashed,cacheHits,cancelled:cancel});
+   },
+   async trashVisualDuplicates(a={}) {
+     const ids=new Set((a.ids||[]).map(Number));
+     if(!ids.size)throw new Error('Select at least one visual duplicate comic.');
+     const vd=buildVisualDuplicateGroups(a&&a.sensitivity);
+     const deletions=[],protectedCopies=[],errors=[];
+     for(const group of vd.groups) {
+       let chosen=group.items.filter(it=>ids.has(it.id));
+       if(!chosen.length)continue;
+       const available=group.items.filter(it=>exists(it.path));
+       if(!available.some(it=>!ids.has(it.id))) {
+         const keepId=available.some(it=>it.id===group.suggestedKeepId)?group.suggestedKeepId:(available[0]?available[0].id:group.items[0].id);
+         const kept=group.items.find(it=>it.id===keepId);
+         if(kept)protectedCopies.push({id:kept.id,name:kept.name,path:kept.path});
+         chosen=chosen.filter(it=>it.id!==keepId);
+       }
+       for(const it of chosen) {
+         try {
+           if(!group.items.some(x=>x.id!==it.id&&rows.some(live=>live.id===x.id)&&exists(x.path))) {
+             throw new Error('At least one copy must be kept in every visual duplicate group.');
+           }
+           const deletion=await deleteDuplicate(getRow(it.id));
+           deletions.push(deletion);
+           removeDeletedRows([deletion]);
+         }catch(e){errors.push({id:it.id,name:it.name,error:e.message});}
+       }
+     }
+     if(deletions.length){persistMemory();persistScanIndex();}
+     return Object.assign(view(),{
+       deletions,
+       protectedCopies,
+       errors,
+       visualDuplicates:buildVisualDuplicateGroups(a&&a.sensitivity)
+     });
+   },
+   async ocrSingle(a={}) {
+     const r=getRow(a.id);
+     if(!exists(r.path))throw new Error('This comic file no longer exists.');
+     const engine=a.engine||settings.coverOcrEngine||'cpu';
+     if(engine==='off')throw new Error('Cover OCR is turned off in Settings. Select CPU Fast or GPU AI first.');
+     const cov=await getCachedCover(r.path,'full');
+     if(!cov||!cov.buffer||!cov.buffer.length)throw new Error('Could not extract Page 1 cover image from this archive.');
+     const ocr=await coverOcr.scanCoverBuffer(cov.buffer,cov.mimeType,{engine});
+     const candidates=[];
+     const seen=new Set();
+     const pushAll=list=>{
+       for(const c of (list||[])) {
+         if(!c||seen.has(c.id))continue;
+         seen.add(c.id);
+         candidates.push(c);
+       }
+     };
+     if(ocr.barcode) {
+       try { pushAll(localGcd.queryBarcode(ocr.barcode,settings)); } catch {}
+     }
+     if(ocr.parsed&&ocr.parsed.series) {
+       try {
+         pushAll(localGcd.queryIssue({
+           series:ocr.parsed.series,
+           issue:ocr.parsed.issue,
+           publisher:ocr.parsed.publisher,
+           date:ocr.parsed.year
+         },settings));
+       } catch {}
+       if(settings.online&&!candidates.length) {
+         try {
+           beginLookup();
+           const online=await lookup.search(
+             {series:ocr.parsed.series,issue:ocr.parsed.issue,publisher:ocr.parsed.publisher,date:ocr.parsed.year},
+             settings,
+             ocr.parsed.series
+           );
+           pushAll(online.results);
+         } catch {}
+       }
+     }
+     return {
+       id:r.id,
+       name:path.basename(r.path),
+       barcode:ocr.barcode,
+       text:ocr.text,
+       parsed:ocr.parsed,
+       candidates,
+       engineUsed:ocr.engineUsed
+     };
+   },
+   async ocrScan(a={}) {
+     cancel=false;
+     const engine=a.engine||settings.coverOcrEngine||'cpu';
+     if(engine==='off')throw new Error('Cover OCR is turned off in Settings. Select CPU Fast or GPU AI first.');
+     const explicit=Array.isArray(a.ids)&&a.ids.length>0;
+     const targetRows=explicit
+       ? a.ids.map(id=>rows.find(x=>x.id===Number(id))).filter(Boolean)
+       : rows.filter(r=>!r.meta.series||!r.meta.issue||!r.meta.publisher||r.source==='Filename'||C.missingFields(r.meta,settings.template).length>0);
+     const total=targetRows.length;
+     let scanned=0,matched=0,barcodeHits=0,lastEngine=engine;
+     if(opts.onProgress)opts.onProgress({type:'ocr-scan',current:0,total,name:''});
+     for(const r of targetRows) {
+       if(cancel)break;
+       try {
+         if(!exists(r.path)){scanned++;continue;}
+         const cov=await getCachedCover(r.path,'full');
+         if(cov&&cov.buffer&&cov.buffer.length) {
+           const ocr=await coverOcr.scanCoverBuffer(cov.buffer,cov.mimeType,{engine});
+           lastEngine=ocr.engineUsed||engine;
+           let best=null;
+           let viaBarcode=false;
+           if(ocr.barcode) {
+             try {
+               const bc=localGcd.queryBarcode(ocr.barcode,settings);
+               if(bc.length){best=bc[0];viaBarcode=true;barcodeHits++;}
+             }catch{}
+           }
+           if(!best&&ocr.parsed&&ocr.parsed.series) {
+             try {
+               const local=localGcd.queryIssue({
+                 series:ocr.parsed.series,
+                 issue:ocr.parsed.issue,
+                 publisher:ocr.parsed.publisher,
+                 date:ocr.parsed.year
+               },settings);
+               if(local.length&&local[0].score>=80)best=local[0];
+             }catch{}
+           }
+           if(!best&&settings.online&&ocr.parsed&&ocr.parsed.series) {
+             try {
+               beginLookup();
+               const online=await lookup.search(
+                 {series:ocr.parsed.series,issue:ocr.parsed.issue,publisher:ocr.parsed.publisher,date:ocr.parsed.year},
+                 settings,
+                 ocr.parsed.series
+               );
+               if(online.results&&online.results.length)best=online.results[0];
+             }catch{}
+           }
+           if(best&&best.meta) {
+             const nextMeta=Object.assign({},r.meta);
+             for(const f of C.FIELDS) {
+               if(best.meta[f]&&(explicit||!nextMeta[f]||r.source==='Filename'))nextMeta[f]=best.meta[f];
+             }
+             r.meta=nextMeta;
+             r.source=viaBarcode?'Cover Barcode (GCD)':'Cover OCR ('+(best.source||'Match')+')';
+             remember(r);
+             matched++;
+           } else if(ocr.parsed&&(ocr.parsed.series||ocr.parsed.issue||ocr.parsed.publisher)) {
+             const nextMeta=Object.assign({},r.meta);
+             let changed=false;
+             if(ocr.parsed.series&&(explicit||!nextMeta.series)){nextMeta.series=ocr.parsed.series;changed=true;}
+             if(ocr.parsed.issue&&(explicit||!nextMeta.issue)){nextMeta.issue=ocr.parsed.issue;changed=true;}
+             if(ocr.parsed.publisher&&(explicit||!nextMeta.publisher)){nextMeta.publisher=ocr.parsed.publisher;changed=true;}
+             if(ocr.parsed.year&&(explicit||!nextMeta.date)){nextMeta.date=ocr.parsed.year;changed=true;}
+             if(changed) {
+               r.meta=nextMeta;
+               r.source='Cover OCR';
+               remember(r);
+               matched++;
+             }
+           }
+         }
+       }catch{}
+       scanned++;
+       if(opts.onProgress)opts.onProgress({type:'ocr-scan',current:scanned,total,name:path.basename(r.path)});
+     }
+     if(matched)persistMemory();
+     return Object.assign(view(),{scanned,matched,barcodeHits,cancelled:cancel,engineUsed:lastEngine});
+   },
    undo() {
      const batch=history[history.length-1];
      if(!batch)throw new Error('There is no rename batch to undo.');
@@ -1156,7 +1417,7 @@ function createHost(opts) {
    }
  };
 
- const READ_ONLY=new Set(['state','settings','cacheInfo','conflicts','conflictDetails','cover','gcdStatus','filePath']);
+ const READ_ONLY=new Set(['state','settings','cacheInfo','conflicts','conflictDetails','cover','gcdStatus','filePath','gpuStatus','visualDuplicates']);
  return {
    async call(method,args={}) {
      if(method==='cancel'){cancel=true;return true;}
@@ -1167,7 +1428,7 @@ function createHost(opts) {
      try{return await M[method](args);}finally{busy=false;}
    },
    isBusy(){return busy;},
-   close(){closed=true;prewarmGen++;localGcd.close();}
+   close(){closed=true;prewarmGen++;localGcd.close();visualDup.closeWorker();coverOcr.closeWorker();}
  };
 }
 module.exports={createHost,safeMove,normalizeInput,cleanupEmptyDirs};

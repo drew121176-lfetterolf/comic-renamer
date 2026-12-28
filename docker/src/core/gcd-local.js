@@ -170,12 +170,15 @@ function createLocalGcd(initialPath) {
  let publisherMap=null;
  let seriesIndex=null; // Map<normalizedName, Array<SeriesEntry>>
  let seriesList=null;  // Array<SeriesEntry> for fast prefix fallback
+ let seriesById=null;
  let issueStmt=null;
+ let barcodeExactStmt=null;
+ let barcodeLikeStmt=null;
 
  function close() {
   if(db){try{db.close();}catch{}}
   db=null;cols=null;statusCache=null;
-  publisherMap=null;seriesIndex=null;seriesList=null;issueStmt=null;
+  publisherMap=null;seriesIndex=null;seriesList=null;seriesById=null;issueStmt=null;barcodeExactStmt=null;barcodeLikeStmt=null;
  }
  function setPath(nextPath) {
   const p=String(nextPath||'').trim();
@@ -195,6 +198,7 @@ function createLocalGcd(initialPath) {
   const rows=conn.prepare('SELECT id, name, '+sYearBegan+', '+sIssueCount+', '+sPubId+' FROM gcd_series'+sDeleted).all();
 
   const idx=new Map();
+  const byId=new Map();
   const list=[];
   const addKey=(k,entry)=>{
    if(!k)return;
@@ -216,6 +220,7 @@ function createLocalGcd(initialPath) {
     publisher_name:pMap.get(r.publisher_id)||''
    };
    list.push(entry);
+   byId.set(entry.id,entry);
    addKey(normName,entry);
    if(/^the\s+/i.test(name)) {
     const noThe=norm(name.replace(/^the\s+/i,''));
@@ -225,6 +230,7 @@ function createLocalGcd(initialPath) {
   publisherMap=pMap;
   seriesIndex=idx;
   seriesList=list;
+  seriesById=byId;
  }
 
  function open() {
@@ -246,6 +252,12 @@ function createLocalGcd(initialPath) {
   const iPubDate=cols.issue.has('publication_date')?'publication_date':'NULL AS publication_date';
   const iTitle=cols.issue.has('title')?'title':'NULL AS title';
   issueStmt=db.prepare('SELECT id, number, '+iOnSale+', '+iKeyDate+', '+iPubDate+', '+iTitle+' FROM gcd_issue WHERE series_id=?'+iDeleted);
+  if(cols.issue.has('barcode')) {
+   barcodeExactStmt=db.prepare('SELECT id, series_id, number, barcode, '+iOnSale+', '+iKeyDate+', '+iPubDate+', '+iTitle+' FROM gcd_issue WHERE barcode=?'+iDeleted+' LIMIT 10');
+   barcodeLikeStmt=db.prepare('SELECT id, series_id, number, barcode, '+iOnSale+', '+iKeyDate+', '+iPubDate+', '+iTitle+' FROM gcd_issue WHERE barcode LIKE ?'+iDeleted+' LIMIT 10');
+  } else {
+   barcodeExactStmt=null;barcodeLikeStmt=null;
+  }
   return db;
  }
 
@@ -262,6 +274,7 @@ function createLocalGcd(initialPath) {
     seriesCount:seriesList?seriesList.length:v.seriesCount,
     issueCount:v.issueCount,
     indexLoaded:Boolean(seriesIndex),
+    hasBarcodeColumn:Boolean(cols&&cols.issue&&cols.issue.has('barcode')),
     mmapBytes:GCD_MMAP_BYTES
    };
    return statusCache;
@@ -369,7 +382,68 @@ function createLocalGcd(initialPath) {
   candidates.sort((a,b)=>b.score-a.score);
   return candidates.slice(0,10);
  }
- return {setPath,status,queryIssue,close,getPath:()=>dbPath,open};
+
+ function queryBarcode(rawBarcode,settings={}) {
+  const conn=open();
+  if(!conn||!barcodeExactStmt||!seriesById)return [];
+  const digits=String(rawBarcode||'').replace(/\D/g,'');
+  if(digits.length<8)return [];
+
+  const exactKeys=[];
+  const addKey=k=>{if(k&&k.length>=8&&!exactKeys.includes(k))exactKeys.push(k);};
+  addKey(digits);
+  if(digits.length>12)addKey(digits.slice(0,12));
+  if(digits.length>=13&&digits.startsWith('0')) {
+   addKey(digits.slice(1));
+   addKey(digits.slice(1,13));
+  }
+
+  const seen=new Set();
+  const matchedRows=[];
+  for(const k of exactKeys) {
+   for(const row of barcodeExactStmt.all(k)) {
+    if(!seen.has(row.id)){seen.add(row.id);matchedRows.push({row,exact:true});}
+   }
+  }
+  if(!matchedRows.length&&barcodeLikeStmt) {
+   const prefixes=[];
+   if(digits.length>=12)prefixes.push(digits.slice(0,12));
+   if(digits.length>=13&&digits.startsWith('0'))prefixes.push(digits.slice(1,13));
+   if(!prefixes.length)prefixes.push(digits);
+   for(const pref of prefixes) {
+    for(const row of barcodeLikeStmt.all(pref+'%')) {
+     if(!seen.has(row.id)){seen.add(row.id);matchedRows.push({row,exact:false});}
+    }
+   }
+  }
+
+  const candidates=[];
+  for(const {row,exact} of matchedRows) {
+   const sr=seriesById.get(row.series_id);
+   if(!sr)continue;
+   const pub=C.normalizePublisher(sr.publisher_name||'');
+   const d=parseGcdDate(row.on_sale_date,row.key_date,row.publication_date,settings.dateSource);
+   candidates.push({
+    source:'Local GCD (Barcode)',
+    id:'gcd-bc-'+row.id,
+    score:exact?100:95,
+    startYear:Number(sr.year_began)||0,
+    barcode:String(row.barcode||''),
+    label:sr.name+(sr.year_began?' ('+sr.year_began+')':'')+' #'+row.number+(pub?' — '+pub:''),
+    meta:{
+     series:sr.name,
+     issue:String(row.number||''),
+     volume:'',
+     publisher:pub,
+     date:d,
+     title:String(row.title||'').trim()
+    }
+   });
+  }
+  candidates.sort((a,b)=>b.score-a.score);
+  return candidates.slice(0,10);
+ }
+ return {setPath,status,queryIssue,queryBarcode,close,getPath:()=>dbPath,open};
 }
 
 module.exports={verifyGcdDb,extractGcdZip,createLocalGcd,parseGcdDate,GCD_MMAP_BYTES};

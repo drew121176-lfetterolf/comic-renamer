@@ -22,13 +22,16 @@
       settings: {}, canUndo: false, undoCount: 0, gcdStatus: {}, publisherMemoryCount: 0, lookupCache: {}
     },
     conflicts: [],
-    tab: (['all','ready','missing','conflict','unchanged'].includes(new URLSearchParams(location.search).get('tab')) ? new URLSearchParams(location.search).get('tab') : 'all'),
+    visualDuplicates: { groups: [], hashedCount: 0, totalRows: 0, sensitivity: 'normal', enabled: true },
+    gpuStatus: null,
+    tab: (['all','ready','missing','conflict','visual','unchanged'].includes(new URLSearchParams(location.search).get('tab')) ? new URLSearchParams(location.search).get('tab') : 'all'),
     query: '',
     page: 1,
     showAll: false,
     coverSize: loadCoverSize(),
     selectedByTab: { all: new Set(), ready: new Set(), missing: new Set(), unchanged: new Set() },
     conflictSelected: new Set(),
+    visualSelected: new Set(),
     busy: false,
     progress: null,
     toast: null,
@@ -104,6 +107,8 @@
       if (!S.scanPath || S.scanPath === '/comics') S.scanPath = st.root || h.comicsRoot || '/comics';
       pruneSelection();
       if (S.tab === 'conflict') await loadConflicts();
+      await loadVisualDuplicates();
+      loadGpuStatus();
       render();
       // Check if a background job is currently running
       const p = await api('GET', '/api/progress').catch(() => null);
@@ -127,6 +132,25 @@
     }
   }
 
+  async function loadVisualDuplicates() {
+    try {
+      const data = await api('GET', '/api/visual-duplicates');
+      S.visualDuplicates = data || { groups: [], hashedCount: 0, totalRows: 0, sensitivity: 'normal', enabled: true };
+      const live = new Set();
+      for (const g of (S.visualDuplicates.groups || [])) for (const it of g.items) live.add(it.id);
+      for (const id of [...S.visualSelected]) if (!live.has(id)) S.visualSelected.delete(id);
+    } catch {}
+  }
+
+  async function loadGpuStatus() {
+    try {
+      S.gpuStatus = await api('GET', '/api/gpu-status');
+    } catch {
+      S.gpuStatus = null;
+    }
+    return S.gpuStatus;
+  }
+
   function statusBadge(r) {
     if (r.status === 'Ready') return '<span class="badge ready">Ready</span>';
     if (r.status === 'Conflict') return '<span class="badge conflict">Conflict</span>';
@@ -145,7 +169,7 @@
           <div class="brand">
             <img src="/logo.png" alt="Logo">
             <h1>Comic Renamer</h1>
-            <span class="pill" id="versionPill">Unraid Docker v1.2.0</span>
+            <span class="pill" id="versionPill">Unraid Docker v1.3.0</span>
             <span id="gcdPillWrap"></span>
           </div>
           <div class="actions">
@@ -230,7 +254,7 @@
 
   function renderHeaderAndToolbar() {
     const verPill = document.getElementById('versionPill');
-    if (verPill) verPill.textContent = 'Unraid Docker v' + (S.health ? S.health.version : '1.2.0');
+    if (verPill) verPill.textContent = 'Unraid Docker v' + (S.health ? S.health.version : '1.3.0');
 
     const gcd = S.state.gcdStatus || {};
     const gcdPillWrap = document.getElementById('gcdPillWrap');
@@ -269,19 +293,23 @@
     if (btnBrowse) btnBrowse.disabled = S.busy;
 
     const sel = curSelected();
-    const selCount = S.tab === 'conflict' ? S.conflictSelected.size : sel.size;
+    const isCardTab = S.tab === 'conflict' || S.tab === 'visual';
+    const selCount = S.tab === 'conflict' ? S.conflictSelected.size : S.tab === 'visual' ? S.visualSelected.size : sel.size;
+    const ocrEngine = (S.state.settings && S.state.settings.coverOcrEngine) || 'cpu';
     const c = S.state.counts || { all: 0 };
     const actionsEl = document.getElementById('toolbarActions');
     if (actionsEl) {
       actionsEl.innerHTML = `
         <button id="btnLookup" ${S.busy || !c.all ? 'disabled' : ''}>Look Up Metadata</button>
-        ${S.tab !== 'conflict' && sel.size >= 2 ? `<button id="btnBatchFix" ${S.busy ? 'disabled' : ''}>Batch Fix (${sel.size})</button>` : ''}
-        ${S.tab !== 'conflict' && sel.size >= 1 ? `<button id="btnResetSel" ${S.busy ? 'disabled' : ''}>Reset to Filename</button>` : ''}
-        <button id="btnRename" class="success" ${S.busy || S.tab === 'conflict' || !sel.size ? 'disabled' : ''}>Rename Selected (${S.tab === 'conflict' ? 0 : sel.size})</button>
+        <button id="btnOcrScan" ${S.busy || !c.all ? 'disabled' : ''} title="Scan comic covers with Barcode + OCR (${ocrEngine === 'gpu' ? 'GPU AI' : ocrEngine === 'cpu' ? 'CPU Fast' : 'Off'})">Scan Covers (OCR)</button>
+        ${!isCardTab && sel.size >= 2 ? `<button id="btnBatchFix" ${S.busy ? 'disabled' : ''}>Batch Fix (${sel.size})</button>` : ''}
+        ${!isCardTab && sel.size >= 1 ? `<button id="btnResetSel" ${S.busy ? 'disabled' : ''}>Reset to Filename</button>` : ''}
+        <button id="btnRename" class="success" ${S.busy || isCardTab || !sel.size ? 'disabled' : ''}>Rename Selected (${isCardTab ? 0 : sel.size})</button>
         <button id="btnUndo" ${S.busy || !S.state.canUndo ? 'disabled' : ''}>Undo${S.state.undoCount ? ' (' + S.state.undoCount + ')' : ''}</button>
         <button id="btnRemoveRenamed" ${S.busy || !c.all ? 'disabled' : ''}>Remove Renamed</button>
       `;
       document.getElementById('btnLookup').onclick = () => doLookup();
+    document.getElementById('btnOcrScan').onclick = () => doOcrScan();
       document.getElementById('btnRename').onclick = () => doRename();
       document.getElementById('btnUndo').onclick = () => doUndo();
       document.getElementById('btnRemoveRenamed').onclick = () => doRemoveRenamed();
@@ -301,6 +329,7 @@
       ['ready', 'Ready', c.ready],
       ['missing', 'Missing', c.missing],
       ['conflict', 'Conflicts', c.conflict],
+      ['visual', 'Visual Dupes', (S.visualDuplicates.groups || []).length],
       ['unchanged', 'Unchanged', c.unchanged]
     ].map(([k, label, cnt]) => `
       <button class="tab ${S.tab === k ? 'active' : ''}" data-tab="${k}">
@@ -312,6 +341,7 @@
         S.tab = btn.dataset.tab;
         S.page = 1;
         if (S.tab === 'conflict') await loadConflicts();
+        if (S.tab === 'visual') await loadVisualDuplicates();
         render();
       };
     });
@@ -452,11 +482,85 @@
     `;
   }
 
+  function renderVisualDuplicates() {
+    const vd = S.visualDuplicates || { groups: [], hashedCount: 0, totalRows: 0, sensitivity: 'normal', enabled: true };
+    const q = S.query.trim().toLowerCase();
+    const groups = (vd.groups || []).filter(g => !q || g.items.some(i => i.name.toLowerCase().includes(q) || (i.series || '').toLowerCase().includes(q)));
+    const sensLabel = vd.sensitivity === 'strict' ? 'Strict (≤4)' : vd.sensitivity === 'loose' ? 'Loose (≤12)' : 'Normal (≤8)';
+    return `
+      <div class="conflicts-wrap">
+        <div class="conflicts-sticky">
+          <div>
+            <strong>${groups.length} visual duplicate group${groups.length === 1 ? '' : 's'}</strong>
+            <span class="pill" style="margin-left:6px">${esc(sensLabel)}</span>
+            <span class="conflicts-note"> · ${vd.hashedCount || 0}/${vd.totalRows || S.state.rows.length} covers hashed · Tap cards to select, 🔍 to zoom, or Compare Side-by-Side.</span>
+          </div>
+          <div class="actions">
+            <button id="btnFindVisualDupes" class="primary" ${S.busy || !S.state.rows.length ? 'disabled' : ''}>Find Visual Dupes</button>
+            <div class="size-toggle" title="Cover card size">
+              <button data-cover-size="medium" class="${S.coverSize === 'medium' ? 'active' : ''}">Medium</button>
+              <button data-cover-size="large" class="${S.coverSize === 'large' ? 'active' : ''}">Large</button>
+              <button data-cover-size="xl" class="${S.coverSize === 'xl' ? 'active' : ''}">XL</button>
+            </div>
+            <button id="btnVisualSelectDupes" ${!groups.length ? 'disabled' : ''}>Select Non-Suggested</button>
+            <button id="btnVisualClear" ${!S.visualSelected.size ? 'disabled' : ''}>Clear (${S.visualSelected.size})</button>
+            <button id="btnVisualDelete" class="danger" ${S.busy || !S.visualSelected.size ? 'disabled' : ''}>Delete Selected (${S.visualSelected.size})</button>
+          </div>
+        </div>
+        ${!groups.length ? `
+          <div class="empty">
+            <h2>${vd.hashedCount ? 'No visual duplicates found' : 'Visual Duplicate Detection'}</h2>
+            <p>${vd.hashedCount
+              ? 'No comics matched within the ' + esc(sensLabel) + ' dHash threshold. Try Loose sensitivity in Settings or click Find Visual Dupes to refresh.'
+              : 'Click <strong>Find Visual Dupes</strong> to hash Page 1 covers (64-bit dHash) and detect duplicate comics even when their filenames are completely different.'}</p>
+          </div>
+        ` : groups.map((g, gIdx) => `
+          <div class="conflict-group">
+            <div class="conflict-head">
+              <div class="conflict-target">Visual Match Cluster #${gIdx + 1} · ${g.items.length} comics</div>
+              <span class="pill amber">${esc(g.similarity)}% match</span>
+              ${g.items.length >= 2 ? `<button class="sm" data-compare-visual="${gIdx}">🔍 Compare Side-by-Side</button>` : ''}
+            </div>
+            <div class="conflict-cards size-${esc(S.coverSize)}">
+              ${g.items.map(it => {
+                const isSel = S.visualSelected.has(it.id);
+                const isKeep = g.suggestedKeepId === it.id;
+                return `
+                  <div class="conflict-card ${isSel ? 'selected' : ''} ${isKeep ? 'suggested' : ''}" data-visual-card="${it.id}">
+                    <div class="cover-box" data-zoom-card="${it.id}">
+                      <button class="zoom-btn" data-zoom-id="${it.id}" title="View full-resolution cover">🔍</button>
+                      <img src="${esc(it.coverUrl)}" alt="Cover" loading="lazy" onerror="this.style.display='none';this.parentElement.insertAdjacentHTML('beforeend','<span>No Cover</span>')">
+                    </div>
+                    <div class="card-body">
+                      <div class="card-top">
+                        <input type="checkbox" class="conf-chk" data-visual-id="${it.id}" ${isSel ? 'checked' : ''}>
+                        <div class="card-name">${esc(it.name)}</div>
+                      </div>
+                      <div class="card-meta">
+                        <span>${esc((it.format || '').toUpperCase().replace('.', ''))}</span>
+                        <span>${fmtBytes(it.size)}</span>
+                        <span>${it.resolution ? esc(it.resolution) : (it.pageCount ? it.pageCount + ' pages' : '—')}</span>
+                      </div>
+                      <div class="tag-list">
+                        ${isKeep ? '<span class="tag keep">Suggested Keep</span>' : '<span class="tag">' + esc(it.similarity) + '% similar</span>'}
+                        ${(it.tags || []).map(t => '<span class="tag">' + esc(t) + '</span>').join('')}
+                      </div>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    `;
+  }
+
   function renderMain() {
     const mainEl = document.getElementById('mainContent');
     if (!mainEl) return;
     const prevScroll = mainEl.scrollTop;
-    mainEl.innerHTML = S.tab === 'conflict' ? renderConflicts() : renderTable();
+    mainEl.innerHTML = S.tab === 'conflict' ? renderConflicts() : S.tab === 'visual' ? renderVisualDuplicates() : renderTable();
     mainEl.scrollTop = prevScroll;
     bindMainEvents(mainEl);
   }
@@ -468,7 +572,7 @@
     const lc = S.state.lookupCache || {};
     f.innerHTML = `
       <span>Root: ${esc(S.state.root || (S.health && S.health.comicsRoot) || '/comics')} · ${c.all.toLocaleString()} comic(s)</span>
-      <span>v${esc(S.health ? S.health.version : '1.2.0')} · Publisher memory: ${S.state.publisherMemoryCount || 0} · Lookup cache: ${lc.entries || 0} (${fmtBytes(lc.bytes || 0)})</span>
+      <span>v${esc(S.health ? S.health.version : '1.3.0')} · Publisher memory: ${S.state.publisherMemoryCount || 0} · Lookup cache: ${lc.entries || 0} (${fmtBytes(lc.bytes || 0)})</span>
     `;
   }
 
@@ -483,9 +587,12 @@
   }
 
   function findConflictItemById(id) {
-    for (const g of S.conflicts) {
-      const it = g.items.find(x => x.id === id);
-      if (it) return { group: g, item: it };
+    const pools = S.tab === 'visual' ? [S.visualDuplicates.groups || [], S.conflicts || []] : [S.conflicts || [], S.visualDuplicates.groups || []];
+    for (const pool of pools) {
+      for (const g of pool) {
+        const it = g.items.find(x => x.id === id);
+        if (it) return { group: g, item: it };
+      }
     }
     return null;
   }
@@ -607,6 +714,40 @@
     if (btnConfClear) btnConfClear.onclick = () => { S.conflictSelected.clear(); renderMain(); };
     const btnConfDelete = document.getElementById('btnConfDelete');
     if (btnConfDelete) btnConfDelete.onclick = () => doDeleteConflicts();
+    const btnFindVisualDupes = document.getElementById('btnFindVisualDupes');
+    if (btnFindVisualDupes) btnFindVisualDupes.onclick = () => doFindVisualDuplicates();
+    const btnVisualSelectDupes = document.getElementById('btnVisualSelectDupes');
+    if (btnVisualSelectDupes) btnVisualSelectDupes.onclick = () => {
+      S.visualSelected.clear();
+      for (const g of (S.visualDuplicates.groups || [])) {
+        for (const it of g.items) {
+          if (it.id !== g.suggestedKeepId) S.visualSelected.add(it.id);
+        }
+      }
+      renderMain();
+    };
+    const btnVisualClear = document.getElementById('btnVisualClear');
+    if (btnVisualClear) btnVisualClear.onclick = () => { S.visualSelected.clear(); renderMain(); };
+    const btnVisualDelete = document.getElementById('btnVisualDelete');
+    if (btnVisualDelete) btnVisualDelete.onclick = () => doDeleteVisualDuplicates();
+
+    const visibleVisualGroups = (S.visualDuplicates.groups || []).filter(g => !q || g.items.some(i => i.name.toLowerCase().includes(q) || (i.series || '').toLowerCase().includes(q)));
+    mainEl.querySelectorAll('[data-compare-visual]').forEach(btn => {
+      btn.onclick = () => {
+        const g = visibleVisualGroups[Number(btn.dataset.compareVisual)];
+        if (g) openCompareLightbox(g);
+      };
+    });
+    mainEl.querySelectorAll('[data-visual-card]').forEach(card => {
+      card.onclick = e => {
+        if (e.target.closest('button')) return;
+        const id = Number(card.dataset.visualCard);
+        if (S.visualSelected.has(id)) S.visualSelected.delete(id);
+        else S.visualSelected.add(id);
+        renderMain();
+      };
+    });
+
     const btnConfKeepBoth = document.getElementById('btnConfKeepBoth');
     if (btnConfKeepBoth) btnConfKeepBoth.onclick = () => doKeepBothSelected();
 
@@ -698,6 +839,7 @@
             pruneSelection();
           }
           if (S.tab === 'conflict') await loadConflicts();
+          if (S.tab === 'visual' || jobType === 'visual-duplicates') await loadVisualDuplicates();
           render();
           setToast(p.error ? p.error : (p.notice || 'Operation complete.'), p.error ? 'error' : 'ok');
         } else {
@@ -747,6 +889,59 @@
       setToast('Removed ' + res.removed + ' already-renamed comic(s) from the list.', 'ok');
     } catch (e) { setToast(e.message, 'error'); }
     finally { S.busy = false; render(); }
+  }
+
+  async function doFindVisualDuplicates() {
+    S.busy = true;
+    S.progress = { type: 'visual-duplicates', running: true, current: 0, total: S.state.rows.length, name: '', notice: 'Hashing covers for visual duplicates...' };
+    render();
+    try {
+      await api('POST', '/api/visual-duplicates', { async: true });
+      startPolling('visual-duplicates');
+    } catch (e) {
+      S.busy = false;
+      S.progress = null;
+      setToast(e.message, 'error');
+      render();
+    }
+  }
+
+  async function doDeleteVisualDuplicates() {
+    const ids = [...S.visualSelected];
+    if (!ids.length) return;
+    S.busy = true; render();
+    try {
+      const res = await api('POST', '/api/visual-duplicates/delete', { ids });
+      S.state = res.state;
+      S.visualSelected.clear();
+      pruneSelection();
+      await loadVisualDuplicates();
+      let msg = 'Moved ' + res.deleted + ' visual duplicate(s) to _Deleted_Duplicates.';
+      if (res.protectedCount) msg += ' Kept ' + res.protectedCount + ' copy(ies) safe.';
+      setToast(msg, 'ok');
+    } catch (e) { setToast(e.message, 'error'); }
+    finally { S.busy = false; render(); }
+  }
+
+  async function doOcrScan() {
+    const engine = (S.state.settings && S.state.settings.coverOcrEngine) || 'cpu';
+    if (engine === 'off') {
+      setToast('Cover OCR is off — open Settings → Cover Scanning to choose CPU Fast or GPU AI.', 'error');
+      return;
+    }
+    const selIds = (S.tab !== 'conflict' && S.tab !== 'visual') ? [...curSelected()] : [];
+    S.busy = true;
+    S.progress = { type: 'ocr-scan', running: true, current: 0, total: selIds.length || S.state.rows.length, name: '', notice: 'Scanning covers (' + (engine === 'gpu' ? 'GPU AI' : 'CPU Fast') + ')...' };
+    render();
+    try {
+      await api('POST', '/api/ocr-scan', { ids: selIds, async: true });
+      startPolling('ocr-scan');
+    } catch (e) {
+      S.busy = false;
+      S.progress = null;
+      setToast(e.message, 'error');
+      render();
+    }
   }
 
   async function doDeleteConflicts() {
@@ -816,6 +1011,28 @@
         </div>
       </div>
     `;
+    (async () => {
+      const badge = document.getElementById('gpuStatusBadge');
+      if (!badge) return;
+      const g = await loadGpuStatus();
+      const b = document.getElementById('gpuStatusBadge');
+      if (!b) return;
+      if (!g) { b.textContent = 'Status unavailable'; return; }
+      if (g.gpuAvailable && g.gpuOcrAvailable) {
+        b.className = 'pill ok';
+        b.textContent = 'GPU Ready: ' + g.gpuName + (g.vramMb ? ' (' + g.vramMb + ' MB)' : '');
+      } else if (g.gpuAvailable) {
+        b.className = 'pill amber';
+        b.textContent = 'GPU Detected: ' + g.gpuName + ' (CPU mode ready)';
+      } else if (g.cpuOcrAvailable) {
+        b.className = 'pill amber';
+        b.textContent = 'No GPU attached — CPU mode ready';
+      } else {
+        b.className = 'pill red';
+        b.textContent = 'OCR binaries missing';
+      }
+    })();
+
     document.getElementById('mClose').onclick = closeModal;
     document.getElementById('mDone').onclick = closeModal;
     document.getElementById('mb').onclick = e => { if (e.target.id === 'mb') closeModal(); };
@@ -1015,6 +1232,31 @@
               </div>
               <span class="hint">${gcd.connected ? 'Connected (RAM-mapped): ' + (gcd.seriesCount || 0).toLocaleString() + ' series, ' + (gcd.issueCount || 0).toLocaleString() + ' issues' : (gcd.error ? 'Error: ' + esc(gcd.error) : 'Drop your extracted gcd.db in /mnt/user/appdata/comic-renamer/ and enter /config/gcd.db')}</span>
             </div>
+            <div class="settings-section">
+              <div class="settings-section-head">
+                <strong>Cover Scanning &amp; Visual Duplicates</strong>
+                <span class="pill ${S.gpuStatus ? (S.gpuStatus.gpuAvailable && S.gpuStatus.gpuOcrAvailable ? 'ok' : S.gpuStatus.cpuOcrAvailable ? 'amber' : 'red') : ''}" id="gpuStatusBadge">${S.gpuStatus ? (S.gpuStatus.gpuAvailable && S.gpuStatus.gpuOcrAvailable ? 'GPU Ready: ' + esc(S.gpuStatus.gpuName) + (S.gpuStatus.vramMb ? ' (' + S.gpuStatus.vramMb + ' MB)' : '') : S.gpuStatus.gpuAvailable ? 'GPU Detected: ' + esc(S.gpuStatus.gpuName) + ' (CPU mode ready)' : S.gpuStatus.cpuOcrAvailable ? 'No GPU attached — CPU mode ready' : 'OCR binaries missing') : 'Checking GPU…'}</span>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>Cover OCR Engine</label>
+                  <select id="sCoverOcrEngine">
+                    <option value="off" ${s.coverOcrEngine === 'off' ? 'selected' : ''}>Off</option>
+                    <option value="cpu" ${!s.coverOcrEngine || s.coverOcrEngine === 'cpu' ? 'selected' : ''}>CPU Fast (Barcode + Tesseract)</option>
+                    <option value="gpu" ${s.coverOcrEngine === 'gpu' ? 'selected' : ''}>GPU AI (NVIDIA CUDA + CPU fallback)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Visual Duplicate Sensitivity</label>
+                  <select id="sVisualSensitivity">
+                    <option value="strict" ${s.visualDuplicateSensitivity === 'strict' ? 'selected' : ''}>Strict (Hamming ≤ 4)</option>
+                    <option value="normal" ${!s.visualDuplicateSensitivity || s.visualDuplicateSensitivity === 'normal' ? 'selected' : ''}>Normal (Hamming ≤ 8)</option>
+                    <option value="loose" ${s.visualDuplicateSensitivity === 'loose' ? 'selected' : ''}>Loose (Hamming ≤ 12)</option>
+                  </select>
+                </div>
+              </div>
+              <label class="check-inline" style="margin-top:4px"><input id="sVisualEnabled" type="checkbox" ${s.visualDuplicatesEnabled !== false ? 'checked' : ''}> Enable Visual Duplicate Detection (Page 1 perceptual dHash)</label>
+            </div>
             <div class="grid2">
               <label class="check-inline"><input id="sOnline" type="checkbox" ${s.online !== false ? 'checked' : ''}> Auto-lookup on scan</label>
               <label class="check-inline"><input id="sIncomplete" type="checkbox" ${s.allowIncomplete ? 'checked' : ''}> Allow renaming incomplete metadata</label>
@@ -1049,7 +1291,10 @@
       comicVineKey: document.getElementById('sKey').value,
       metronUser: document.getElementById('sMetronUser').value,
       metronPassword: document.getElementById('sMetronPass').value,
-      gcdDbPath: document.getElementById('sGcdPath').value
+      gcdDbPath: document.getElementById('sGcdPath').value,
+      coverOcrEngine: document.getElementById('sCoverOcrEngine').value,
+      visualDuplicatesEnabled: document.getElementById('sVisualEnabled').checked,
+      visualDuplicateSensitivity: document.getElementById('sVisualSensitivity').value
     });
 
     document.getElementById('mClose').onclick = closeModal;
@@ -1210,7 +1455,9 @@
               <div class="inline">
                 <input id="eQuery" type="text" value="${esc(r.series)}" placeholder="Series search query">
                 <button id="btnSearchMatches">Search</button>
+                <button id="btnOcrSingle" title="Read barcode &amp; cover text from Page 1">📷 Scan Cover</button>
               </div>
+              <div id="ocrStatus" class="hint" style="display:none;margin-top:4px"></div>
               <div id="matchResults" class="match-list" style="display:none"></div>
             </div>
           </div>
@@ -1269,6 +1516,55 @@
         box.innerHTML = '<div class="match-item"><span class="hint">' + esc(e.message) + '</span></div>';
       }
     };
+    const btnOcrSingle = document.getElementById('btnOcrSingle');
+    if (btnOcrSingle) btnOcrSingle.onclick = async () => {
+      const stEl = document.getElementById('ocrStatus');
+      const box = document.getElementById('matchResults');
+      stEl.style.display = 'block';
+      stEl.textContent = 'Scanning Page 1 cover (barcode + OCR)…';
+      btnOcrSingle.disabled = true;
+      try {
+        const res = await api('POST', '/api/ocr-single', { id: r.id });
+        const p = res.parsed || {};
+        const parts = [];
+        if (res.engineUsed) parts.push('Engine: ' + res.engineUsed);
+        if (res.barcode) parts.push('Barcode: ' + res.barcode);
+        if (p.series) parts.push('Title: ' + p.series);
+        if (p.issue) parts.push('#' + p.issue);
+        if (p.publisher) parts.push(p.publisher);
+        stEl.textContent = parts.length ? parts.join(' · ') : 'No text or barcode detected on Page 1.';
+        if (p.series && !document.getElementById('eSeries').value) document.getElementById('eSeries').value = p.series;
+        if (p.issue && !document.getElementById('eIssue').value) document.getElementById('eIssue').value = p.issue;
+        if (p.publisher && !document.getElementById('ePublisher').value) document.getElementById('ePublisher').value = p.publisher;
+        if (p.year && !document.getElementById('eDate').value) document.getElementById('eDate').value = p.year;
+        if (p.series) document.getElementById('eQuery').value = p.series;
+        const list = res.candidates || [];
+        if (list.length) {
+          box.style.display = 'block';
+          box.innerHTML = list.map((it, idx) => `
+            <div class="match-item" data-midx="${idx}">
+              <span class="wrap-text">${esc(it.label || (it.meta && it.meta.series) || '')}</span>
+              <span class="badge src">${esc(it.source || '')}</span>
+            </div>
+          `).join('');
+          box.querySelectorAll('[data-midx]').forEach(el => {
+            el.onclick = () => {
+              const pick = list[Number(el.dataset.midx)].meta || {};
+              if (pick.series) document.getElementById('eSeries').value = pick.series;
+              if (pick.issue) document.getElementById('eIssue').value = pick.issue;
+              if (pick.publisher) document.getElementById('ePublisher').value = pick.publisher;
+              if (pick.date) document.getElementById('eDate').value = pick.date;
+              if (pick.volume) document.getElementById('eVolume').value = pick.volume;
+            };
+          });
+        }
+      } catch (e) {
+        stEl.textContent = 'OCR error: ' + e.message;
+      } finally {
+        btnOcrSingle.disabled = false;
+      }
+    };
+
     document.getElementById('mSave').onclick = async () => {
       try {
         const res = await api('POST', '/api/edit', {
@@ -1291,5 +1587,5 @@
     };
   }
 
-  refreshState();
+  refreshState().then(() => { if (new URLSearchParams(location.search).get('settings') === '1') openSettingsModal(); });
 })();

@@ -202,7 +202,7 @@ describe('Comic Renamer Unraid Docker API Contract', () => {
     assert.deepEqual(r.data, {
       ok: true,
       app: 'Comic Renamer',
-      version: '1.2.0',
+      version: '1.3.0',
       comicsRoot,
       configDir
     });
@@ -659,5 +659,272 @@ describe('Comic Renamer Unraid Docker v1.2.0 Features & Audit Fixes', () => {
     const rst = await req('POST', '/api/reset', { ids: [st.rows[0].id] });
     assert.equal(rst.status, 200);
     assert.equal(rst.data.state.counts.all, 5);
+  });
+});
+
+
+describe('Comic Renamer Unraid Docker v1.3.0 Cover Scanning & Visual Duplicates', () => {
+  let tmpRoot, comicsDir, configDir, srv, baseUrl;
+  async function r130(method, urlPath, body) {
+    const res = await fetch(baseUrl + urlPath, {
+      method,
+      headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
+      body: body !== undefined ? JSON.stringify(body) : undefined
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    return { status: res.status, json, text };
+  }
+
+  function generateTestCovers(outDir) {
+    const py = [
+      'from PIL import Image, ImageDraw, ImageFont',
+      'import os, sys',
+      'out = sys.argv[1]',
+      'os.makedirs(out, exist_ok=True)',
+      '# Cover A: distinctive diagonal/striped artwork (400x600)',
+      'imA = Image.new("RGB", (400, 600), (20, 40, 120))',
+      'dA = ImageDraw.Draw(imA)',
+      'dA.rectangle([0, 0, 400, 140], fill=(220, 30, 40))',
+      'dA.ellipse([80, 180, 320, 420], fill=(250, 210, 40))',
+      'dA.rectangle([40, 460, 360, 560], fill=(240, 240, 245))',
+      'imA.save(os.path.join(out, "cover_a_hd.jpg"), "JPEG", quality=92)',
+      '# Cover A resized & recompressed (same artwork, smaller resolution)',
+      'imA_small = imA.resize((240, 360), Image.Resampling.LANCZOS)',
+      'imA_small.save(os.path.join(out, "cover_a_sd.jpg"), "JPEG", quality=72)',
+      '# Cover B: totally different visual layout (checkerboard / inverted quadrants)',
+      'imB = Image.new("RGB", (400, 600), (245, 245, 245))',
+      'dB = ImageDraw.Draw(imB)',
+      'dB.rectangle([0, 0, 200, 300], fill=(10, 10, 15))',
+      'dB.rectangle([200, 300, 400, 600], fill=(15, 120, 40))',
+      'dB.polygon([(200, 50), (380, 280), (20, 280)], fill=(20, 20, 20))',
+      'imB.save(os.path.join(out, "cover_b_diff.jpg"), "JPEG", quality=90)',
+      '# Cover OCR: clean high-contrast comic cover text for real Tesseract OCR',
+      'imOcr = Image.new("RGB", (800, 1100), (255, 255, 255))',
+      'dO = ImageDraw.Draw(imOcr)',
+      'font = None',
+      'for fp in ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"]:',
+      '    if os.path.exists(fp):',
+      '        font = ImageFont.truetype(fp, 56)',
+      '        fontSm = ImageFont.truetype(fp, 42)',
+      '        break',
+      'if font is None:',
+      '    font = ImageFont.load_default()',
+      '    fontSm = font',
+      'dO.text((60, 80), "MARVEL COMICS", fill=(0, 0, 0), font=fontSm)',
+      'dO.text((60, 220), "AMAZING SPIDER-MAN", fill=(0, 0, 0), font=font)',
+      'dO.text((60, 360), "#12", fill=(0, 0, 0), font=font)',
+      'dO.text((60, 490), "2024", fill=(0, 0, 0), font=fontSm)',
+      'imOcr.save(os.path.join(out, "cover_ocr.png"), "PNG")'
+    ].join('\n');
+    const { execFileSync } = require('child_process');
+    execFileSync('python3', ['-c', py, outDir], { stdio: 'pipe' });
+  }
+
+  function makeCbzWithCover(destPath, coverFile, coverEntryName) {
+    const coverBytes = fs.readFileSync(coverFile);
+    const zipBuf = makeZip([{ name: coverEntryName || '001.jpg', data: coverBytes }]);
+    fs.writeFileSync(destPath, zipBuf);
+  }
+
+  before(async () => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'comic-renamer-v130-'));
+    comicsDir = path.join(tmpRoot, 'comics');
+    configDir = path.join(tmpRoot, 'config');
+    const artDir = path.join(tmpRoot, 'art');
+    fs.mkdirSync(comicsDir, { recursive: true });
+    fs.mkdirSync(configDir, { recursive: true });
+    generateTestCovers(artDir);
+
+    makeCbzWithCover(path.join(comicsDir, 'alpha_scan01.cbz'), path.join(artDir, 'cover_a_hd.jpg'), '001.jpg');
+    makeCbzWithCover(path.join(comicsDir, 'totally_different_99.cbz'), path.join(artDir, 'cover_a_sd.jpg'), '001.jpg');
+    makeCbzWithCover(path.join(comicsDir, 'unique_book_05.cbz'), path.join(artDir, 'cover_b_diff.jpg'), '001.jpg');
+    makeCbzWithCover(path.join(comicsDir, 'scan04.cbz'), path.join(artDir, 'cover_ocr.png'), '001.png');
+
+    // Create test GCD SQLite DB with barcode column
+    const { DatabaseSync } = require('node:sqlite');
+    const gcdPath = path.join(configDir, 'gcd-v130.db');
+    const db = new DatabaseSync(gcdPath);
+    db.exec(`
+      CREATE TABLE gcd_publisher (id INTEGER PRIMARY KEY, name TEXT);
+      CREATE TABLE gcd_series (id INTEGER PRIMARY KEY, name TEXT, year_began INTEGER, issue_count INTEGER, publisher_id INTEGER, deleted INTEGER DEFAULT 0);
+      CREATE TABLE gcd_issue (id INTEGER PRIMARY KEY, series_id INTEGER, number TEXT, barcode TEXT, on_sale_date TEXT, key_date TEXT, publication_date TEXT, title TEXT, deleted INTEGER DEFAULT 0);
+      INSERT INTO gcd_publisher VALUES (1, 'Marvel Comics'), (2, 'DC Comics');
+      INSERT INTO gcd_series VALUES (10, 'Amazing Spider-Man', 2022, 60, 1, 0), (20, 'Batman', 2016, 150, 2, 0);
+      INSERT INTO gcd_issue VALUES
+        (1001, 10, '12', '75960620200301211', '2024-03-13', '2024-05-00', 'May 2024', 'Web of Shadows', 0),
+        (2001, 20, '100', '76194134182810011', '2020-10-06', '2020-12-00', 'December 2020', 'The Joker War Finale', 0);
+    `);
+    db.close();
+
+    srv = createServer({ comicsRoot: comicsDir, configDir, port: 0, bindHost: '127.0.0.1' });
+    await new Promise(resolve => srv.server.listen(0, '127.0.0.1', resolve));
+    baseUrl = 'http://127.0.0.1:' + srv.server.address().port;
+
+    // Connect test GCD DB and scan comics
+    await r130('POST', '/api/settings', { gcdDbPath: gcdPath, coverOcrEngine: 'cpu', visualDuplicatesEnabled: true, visualDuplicateSensitivity: 'normal' });
+    await r130('POST', '/api/scan', { path: comicsDir, recursive: true });
+  });
+
+  after(async () => {
+    if (srv) { srv.host.close(); await new Promise(r => srv.server.close(r)); }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it('GET /api/gpu-status returns expected hardware and OCR capability fields', async () => {
+    const r = await r130('GET', '/api/gpu-status');
+    assert.equal(r.status, 200);
+    assert.equal(typeof r.json.gpuAvailable, 'boolean');
+    assert.equal(typeof r.json.gpuName, 'string');
+    assert.equal(typeof r.json.vramMb, 'number');
+    assert.equal(r.json.cpuOcrAvailable, true);
+    assert.equal(typeof r.json.gpuOcrAvailable, 'boolean');
+    assert.equal(r.json.activeEngine, 'cpu');
+  });
+
+  it('Persists coverOcrEngine, visualDuplicatesEnabled, and visualDuplicateSensitivity settings', async () => {
+    const r1 = await r130('POST', '/api/settings', {
+      coverOcrEngine: 'gpu',
+      visualDuplicatesEnabled: false,
+      visualDuplicateSensitivity: 'strict'
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.json.settings.coverOcrEngine, 'gpu');
+    assert.equal(r1.json.settings.visualDuplicatesEnabled, false);
+    assert.equal(r1.json.settings.visualDuplicateSensitivity, 'strict');
+
+    const r2 = await r130('POST', '/api/settings', {
+      coverOcrEngine: 'cpu',
+      visualDuplicatesEnabled: true,
+      visualDuplicateSensitivity: 'normal'
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.json.settings.coverOcrEngine, 'cpu');
+    assert.equal(r2.json.settings.visualDuplicatesEnabled, true);
+    assert.equal(r2.json.settings.visualDuplicateSensitivity, 'normal');
+  });
+
+  it('gcd-local.js queryBarcode resolves exact, 12-digit prefix, and EAN-13 leading-zero barcodes', async () => {
+    const { createLocalGcd } = require('../src/core/gcd-local');
+    const gcd = createLocalGcd(path.join(configDir, 'gcd-v130.db'));
+    try {
+      const exact = gcd.queryBarcode('75960620200301211');
+      assert.equal(exact.length, 1);
+      assert.equal(exact[0].meta.series, 'Amazing Spider-Man');
+      assert.equal(exact[0].meta.issue, '12');
+      assert.equal(exact[0].meta.publisher, 'Marvel Comics');
+      assert.equal(exact[0].meta.date, '2024-03-13');
+
+      const prefix12 = gcd.queryBarcode('761941341828');
+      assert.equal(prefix12.length, 1);
+      assert.equal(prefix12[0].meta.series, 'Batman');
+      assert.equal(prefix12[0].meta.issue, '100');
+
+      const ean13 = gcd.queryBarcode('0759606202003');
+      assert.equal(ean13.length, 1);
+      assert.equal(ean13[0].meta.series, 'Amazing Spider-Man');
+    } finally {
+      gcd.close();
+    }
+  });
+
+  it('Visual duplicate detection groups resized/identical covers across different filenames and caches hashes', async () => {
+    const start = await r130('POST', '/api/visual-duplicates', { async: true });
+    assert.equal(start.status, 202);
+    assert.equal(start.json.started, true);
+
+    let prog;
+    for (let i = 0; i < 60; i++) {
+      prog = (await r130('GET', '/api/progress')).json;
+      if (!prog.running) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    assert.equal(prog.running, false);
+    assert.equal(prog.error, null);
+    assert.equal(prog.summary.groupCount, 1);
+    assert.ok(prog.summary.newlyHashed >= 4);
+
+    const vd = await r130('GET', '/api/visual-duplicates');
+    assert.equal(vd.status, 200);
+    assert.equal(vd.json.groups.length, 1);
+    const grp = vd.json.groups[0];
+    assert.equal(grp.items.length, 2);
+    assert.ok(grp.similarity >= 90, 'Expected >= 90% similarity, got ' + grp.similarity);
+    const names = grp.items.map(i => i.name).sort();
+    assert.deepEqual(names, ['alpha_scan01.cbz', 'totally_different_99.cbz']);
+    assert.ok(grp.items[0].coverUrl.includes('/api/cover/'));
+    assert.ok(grp.items[0].fullCoverUrl.includes('size=full'));
+    assert.ok(grp.items[0].resolution.includes('×'));
+
+    // Second run uses cached coverHash from scan-index.json
+    const run2 = await r130('POST', '/api/visual-duplicates', { async: false });
+    assert.equal(run2.status, 200);
+    assert.equal(run2.json.newlyHashed, 0);
+    assert.ok(run2.json.cacheHits >= 4);
+
+    // Deleting both items in cluster protects >= 1 copy and moves the other to _Deleted_Duplicates
+    const del = await r130('POST', '/api/visual-duplicates/delete', {
+      ids: grp.items.map(i => i.id)
+    });
+    assert.equal(del.status, 200);
+    assert.equal(del.json.deleted, 1);
+    assert.equal(del.json.protectedCount, 1);
+  });
+
+  it('CPU OCR (tesseract) extracts title/issue/publisher from cover inside .cbz, matches GCD, and falls back from GPU cleanly', async () => {
+    const st = (await r130('GET', '/api/state')).json;
+    const scan04 = st.rows.find(r => r.name === 'scan04.cbz');
+    assert.ok(scan04, 'scan04.cbz should be in scanned rows');
+
+    // Single cover OCR via /api/ocr-single
+    const single = await r130('POST', '/api/ocr-single', { id: scan04.id, engine: 'cpu' });
+    assert.equal(single.status, 200);
+    assert.equal(single.json.engineUsed, 'cpu');
+    assert.ok(/spider-man/i.test(single.json.parsed.series), 'Expected Spider-Man in parsed series: ' + JSON.stringify(single.json.parsed));
+    assert.equal(single.json.parsed.issue, '12');
+    assert.equal(single.json.parsed.publisher, 'Marvel Comics');
+    assert.ok(single.json.candidates.length >= 1, 'Got single.json: ' + JSON.stringify(single.json));
+    assert.equal(single.json.candidates[0].meta.series, 'Amazing Spider-Man');
+
+    // GPU engine falls back cleanly to CPU when CUDA/EasyOCR is not present
+    const gpuFallback = await r130('POST', '/api/ocr-single', { id: scan04.id, engine: 'gpu' });
+    assert.equal(gpuFallback.status, 200);
+    assert.equal(gpuFallback.json.engineUsed, 'cpu-fallback');
+    assert.equal(gpuFallback.json.parsed.issue, '12');
+
+    // Batch async OCR scan updates scan04.cbz metadata
+    const batch = await r130('POST', '/api/ocr-scan', { ids: [scan04.id], async: true });
+    assert.equal(batch.status, 202);
+    let prog;
+    for (let i = 0; i < 80; i++) {
+      prog = (await r130('GET', '/api/progress')).json;
+      if (!prog.running) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    assert.equal(prog.running, false);
+    assert.equal(prog.error, null);
+    assert.equal(prog.summary.matched, 1);
+
+    const stAfter = (await r130('GET', '/api/state')).json;
+    const updated = stAfter.rows.find(r => r.id === scan04.id);
+    assert.equal(updated.series, 'Amazing Spider-Man');
+    assert.equal(updated.issue, '12');
+    assert.equal(updated.publisher, 'Marvel Comics');
+
+    // When coverOcrEngine is 'off', /api/ocr-scan returns 400 cleanly
+    await r130('POST', '/api/settings', { coverOcrEngine: 'off' });
+    const offRes = await r130('POST', '/api/ocr-scan', { async: true });
+    assert.equal(offRes.status, 400);
+  });
+
+  it('gpu_ocr.py compiles cleanly and outputs valid JSON for --check', () => {
+    const { execFileSync } = require('child_process');
+    const script = path.join(__dirname, '..', 'src', 'core', 'gpu_ocr.py');
+    execFileSync('python3', ['-m', 'py_compile', script], { stdio: 'pipe' });
+    const out = execFileSync('python3', [script, '--check'], { encoding: 'utf8' });
+    const parsed = JSON.parse(out.trim());
+    assert.equal(typeof parsed.easyocrAvailable, 'boolean');
+    assert.equal(typeof parsed.cudaAvailable, 'boolean');
   });
 });

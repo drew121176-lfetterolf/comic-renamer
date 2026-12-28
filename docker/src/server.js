@@ -7,7 +7,7 @@ const C = require('./core/core');
 const { createHost } = require('./core/host');
 
 const APP_NAME = 'Comic Renamer';
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const DELETED_DIR = '_Deleted_Duplicates';
 const SKIP_DIR = /^(\$RECYCLE\.BIN|System Volume Information|@eaDir|#recycle|#snapshot|\.Trash.*|\.recycle|_Deleted_Duplicates)$/i;
 
@@ -757,6 +757,211 @@ function createServer(options = {}) {
       const raw = await host.call('reset', body);
       return sendJson(res, 200, { state: serializeState(raw) });
     }
+
+    // 23. GPU & OCR engine status
+    if (method === 'GET' && pathname === '/api/gpu-status') {
+      const info = await host.call('gpuStatus');
+      return sendJson(res, 200, info);
+    }
+
+    // 24. Visual Duplicates — read cached groups
+    if (method === 'GET' && pathname === '/api/visual-duplicates') {
+      const raw = await host.call('visualDuplicates', {
+        sensitivity: url.searchParams.get('sensitivity') || undefined
+      });
+      const groups = (raw.groups || []).map(g => ({
+        groupKey: g.groupKey,
+        anchorHash: g.anchorHash,
+        similarity: g.similarity,
+        suggestedKeepId: g.suggestedKeepId,
+        classification: g.classification,
+        classificationLabel: g.classificationLabel,
+        items: (g.items || []).map(it => {
+          const v = Math.floor(it.mtimeMs || 0) + '-' + (it.size || 0);
+          return {
+            id: it.id,
+            name: it.name,
+            path: it.path,
+            size: it.size || 0,
+            pageCount: it.pageCount || 0,
+            format: it.format || '',
+            hash: it.hash || '',
+            width: it.width || 0,
+            height: it.height || 0,
+            resolution: it.resolution || '',
+            similarity: it.similarity || 100,
+            hammingDistance: it.hammingDistance || 0,
+            series: it.series || '',
+            issue: it.issue || '',
+            publisher: it.publisher || '',
+            tags: it.tags || [],
+            coverUrl: '/api/cover/' + it.id + '?size=card&v=' + v,
+            fullCoverUrl: '/api/cover/' + it.id + '?size=full&v=' + v
+          };
+        })
+      }));
+      return sendJson(res, 200, {
+        groups,
+        hashedCount: raw.hashedCount || 0,
+        totalRows: raw.totalRows || 0,
+        sensitivity: raw.sensitivity || 'normal',
+        enabled: !!raw.enabled
+      });
+    }
+
+    // 25. Visual Duplicates — compute hashes & cluster (async by default -> HTTP 202, sync if async: false)
+    if (method === 'POST' && pathname === '/api/visual-duplicates') {
+      const body = await readJsonBody(req);
+      const sensitivity = body.sensitivity || undefined;
+      if (body.async === false) {
+        if (progressState.running || host.isBusy()) {
+          return sendJson(res, 409, { error: 'Another operation is already running.' });
+        }
+        const raw = await host.call('findVisualDuplicates', { sensitivity });
+        return sendJson(res, 200, raw);
+      }
+      if (progressState.running || host.isBusy()) {
+        return sendJson(res, 409, { error: 'Another operation is already running.' });
+      }
+      progressState = {
+        type: 'visual-duplicates',
+        running: true,
+        current: 0,
+        total: 0,
+        name: '',
+        notice: 'Hashing comic covers for visual duplicates...',
+        done: false,
+        error: null,
+        summary: null
+      };
+      host.call('findVisualDuplicates', { sensitivity })
+        .then(raw => {
+          const gCount = (raw.groups || []).length;
+          progressState = {
+            type: 'visual-duplicates',
+            running: false,
+            current: raw.totalRows || 0,
+            total: raw.totalRows || 0,
+            name: '',
+            notice: raw.cancelled
+              ? 'Visual duplicate scan cancelled.'
+              : ('Found ' + gCount + ' visual duplicate group' + (gCount === 1 ? '' : 's') + ' (' + (raw.newlyHashed || 0) + ' newly hashed, ' + (raw.cacheHits || 0) + ' cached).'),
+            done: true,
+            error: null,
+            summary: { groupCount: gCount, newlyHashed: raw.newlyHashed || 0, cacheHits: raw.cacheHits || 0 }
+          };
+        })
+        .catch(err => {
+          progressState = {
+            type: 'visual-duplicates',
+            running: false,
+            current: progressState.current,
+            total: progressState.total,
+            name: '',
+            notice: '',
+            done: true,
+            error: err.message || 'Visual duplicate scan failed.',
+            summary: null
+          };
+        });
+      return sendJson(res, 202, {
+        started: true,
+        job: { type: 'visual-duplicates', running: true, current: 0, total: 0, name: '' }
+      });
+    }
+
+    // 26. Visual Duplicates — delete selected (keeps >= 1 copy per cluster)
+    if (method === 'POST' && pathname === '/api/visual-duplicates/delete') {
+      const body = await readJsonBody(req);
+      const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(Number.isFinite) : [];
+      if (!ids.length) return sendJson(res, 400, { error: 'Select at least one visual duplicate comic.' });
+      const raw = await host.call('trashVisualDuplicates', { ids });
+      return sendJson(res, 200, {
+        deleted: (raw.deletions || []).length,
+        protectedCount: (raw.protectedCopies || []).length,
+        deletions: raw.deletions || [],
+        protectedCopies: raw.protectedCopies || [],
+        errors: raw.errors || [],
+        state: serializeState(raw)
+      });
+    }
+
+    // 27. Cover OCR — batch async scan (HTTP 202 default, sync if async: false)
+    if (method === 'POST' && pathname === '/api/ocr-scan') {
+      const body = await readJsonBody(req);
+      const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(Number.isFinite) : [];
+      const curSettings = (await host.call('settings')).settings || {};
+      const engine = body.engine || curSettings.coverOcrEngine || 'cpu';
+      if (engine === 'off') {
+        return sendJson(res, 400, { error: 'Cover OCR is turned off in Settings. Select CPU Fast or GPU AI first.' });
+      }
+      if (progressState.running || host.isBusy()) {
+        return sendJson(res, 409, { error: 'Another operation is already running.' });
+      }
+      if (body.async === false) {
+        const raw = await host.call('ocrScan', { ids: ids.length ? ids : undefined, engine });
+        return sendJson(res, 200, {
+          scanned: raw.scanned || 0,
+          matched: raw.matched || 0,
+          barcodeHits: raw.barcodeHits || 0,
+          engineUsed: raw.engineUsed || engine,
+          state: serializeState(raw)
+        });
+      }
+      progressState = {
+        type: 'ocr-scan',
+        running: true,
+        current: 0,
+        total: ids.length,
+        name: '',
+        notice: 'Scanning comic covers (' + (engine === 'gpu' ? 'GPU AI' : 'CPU Fast') + ')...',
+        done: false,
+        error: null,
+        summary: null
+      };
+      host.call('ocrScan', { ids: ids.length ? ids : undefined, engine })
+        .then(raw => {
+          progressState = {
+            type: 'ocr-scan',
+            running: false,
+            current: raw.scanned || 0,
+            total: raw.scanned || 0,
+            name: '',
+            notice: raw.cancelled
+              ? 'Cover OCR scan cancelled.'
+              : ('Cover OCR scanned ' + (raw.scanned || 0) + ' comic(s), matched ' + (raw.matched || 0) + (raw.barcodeHits ? ' (' + raw.barcodeHits + ' via barcode)' : '') + ' [' + (raw.engineUsed || engine) + '].'),
+            done: true,
+            error: null,
+            summary: { scanned: raw.scanned || 0, matched: raw.matched || 0, barcodeHits: raw.barcodeHits || 0, engineUsed: raw.engineUsed || engine }
+          };
+        })
+        .catch(err => {
+          progressState = {
+            type: 'ocr-scan',
+            running: false,
+            current: progressState.current,
+            total: progressState.total,
+            name: '',
+            notice: '',
+            done: true,
+            error: err.message || 'Cover OCR scan failed.',
+            summary: null
+          };
+        });
+      return sendJson(res, 202, {
+        started: true,
+        job: { type: 'ocr-scan', running: true, current: 0, total: ids.length, name: '' }
+      });
+    }
+
+    // 28. Cover OCR — single comic (for Edit / Fix Metadata modal)
+    if (method === 'POST' && pathname === '/api/ocr-single') {
+      const body = await readJsonBody(req);
+      if (body.id === undefined || body.id === null) return sendJson(res, 400, { error: 'Missing comic id.' });
+      const result = await host.call('ocrSingle', { id: Number(body.id), engine: body.engine || undefined });
+      return sendJson(res, 200, result);
+    }
+
     if (method === 'POST' && pathname === '/api/clear') {
       await readJsonBody(req);
       const raw = await host.call('clear');
