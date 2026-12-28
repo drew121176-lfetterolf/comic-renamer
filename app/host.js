@@ -32,45 +32,45 @@ function safeMove(from,to) {
  if(from===to)return;
  if(!exists(from))throw new Error('The original file no longer exists.');
  if(path.dirname(from)!==path.dirname(to))throw new Error('Renaming must stay in the same folder.');
- if(/[\\/]/.test(path.basename(to)))throw new Error('Invalid destination.');
+ const name=path.basename(to);
+ if(!name||name==='.'||name==='..'||/[\\/<>:"|?*\x00-\x1f]/.test(name)||/[. ]$/.test(name))throw new Error('Invalid destination filename.');
  if(conflictOnDisk(from,to))throw new Error('A file with the destination name already exists. Nothing was overwritten.');
  const caseOnly=process.platform==='win32'&&from.toLowerCase()===to.toLowerCase();
  if(caseOnly) {
    const tmp=path.join(path.dirname(from),'.comic-rename-'+crypto.randomUUID()+'.tmp');
    fs.renameSync(from,tmp);
    try{fs.renameSync(tmp,to);}catch(e){if(!exists(from))fs.renameSync(tmp,from);throw e;}
-   return;
- }
- // Creating a hard link fails atomically if another process creates the destination.
- try {
-   fs.linkSync(from,to);
- } catch(e) {
-   if(e.code==='EEXIST')throw new Error('A file with the destination name already exists. Nothing was overwritten.');
-   if(!['EPERM','EACCES','ENOTSUP','EOPNOTSUPP','ENOSYS','EXDEV','EINVAL','EISDIR','UNKNOWN'].includes(e.code))throw e;
-   // Some NAS, FAT and exFAT volumes do not support hard links.
-   // Exclusive copying preserves the no-overwrite guarantee on those volumes.
-   if(e.code==='EACCES'&&process.platform!=='win32')throw e;
-   let created=false;
+ } else {
+   // A native rename notifies Windows Explorer and network shares of the new name.
    try {
+     fs.renameSync(from,to);
+   } catch(e) {
+     if(e.code!=='EXDEV')throw e;
      const input=fs.openSync(from,'r');
+     let created=false;
      try {
-       const output=fs.openSync(to,'wx');created=true;
        try {
-         const buf=Buffer.allocUnsafe(1024*1024);let n;
-         while((n=fs.readSync(input,buf,0,buf.length,null))>0) {
-           let written=0;while(written<n)written+=fs.writeSync(output,buf,written,n-written);
-         }
-       }finally{fs.closeSync(output);}
-     }finally{fs.closeSync(input);}
-     const st=fs.statSync(from);try{fs.utimesSync(to,st.atime,st.mtime);}catch{}
-     fs.unlinkSync(from);
-   }catch(err) {
-     if(created){try{fs.unlinkSync(to);}catch{}}
-     throw err;
+         const output=fs.openSync(to,'wx');created=true;
+         try {
+           const buf=Buffer.allocUnsafe(1024*1024);let n;
+           while((n=fs.readSync(input,buf,0,buf.length,null))>0) {
+             let written=0;while(written<n)written+=fs.writeSync(output,buf,written,n-written);
+           }
+         }finally{fs.closeSync(output);}
+         const st=fs.statSync(from);try{fs.utimesSync(to,st.atime,st.mtime);}catch{}
+       } finally {fs.closeSync(input);}
+       if(!exists(to))throw new Error('The copied file could not be verified.');
+       fs.unlinkSync(from);
+     }catch(err) {
+       if(created&&exists(from)){try{fs.unlinkSync(to);}catch{}}
+       throw err;
+     }
    }
-   return;
  }
- try{fs.unlinkSync(from);}catch(e){try{fs.unlinkSync(to);}catch{}throw e;}
+ if(!exists(to)) {
+   const e=new Error('Windows did not confirm the renamed file. Check the folder before trying again.');
+   e.code='RENAME_UNVERIFIED';throw e;
+ }
 }
 function createHost(opts) {
  const dir=opts.dataDir;fs.mkdirSync(dir,{recursive:true});
@@ -213,10 +213,17 @@ function createHost(opts) {
  function identity(p){const st=fs.statSync(p);return {size:st.size,ino:st.ino,mtimeMs:st.mtimeMs};}
  const M={
    state(){return view();},
+   filePath(a){const r=getRow(a.id);if(!exists(r.path))throw new Error('This comic file no longer exists.');return r.path;},
    async pickFolder(){const p=await opts.pickFolder();return p?scan({root:p}):view();},
    async pickFiles(){const p=opts.pickFiles?await opts.pickFiles():[];return p&&p.length?scan({paths:p,append:rows.length>0}):view();},
    scan,
    clear(){rows=[];root='';lastPaths=[];return view();},
+   removeRenamed() {
+     const ids=new Set(view().rows.filter(r=>r.status==='Unchanged'||r.renamedInSession).map(r=>r.id));
+     // Only remove preview entries. Files and undo history remain untouched.
+     rows=rows.filter(r=>!ids.has(r.id));
+     return Object.assign(view(),{removed:ids.size});
+   },
    saveSettings(a){const s=validateSettings(a);save('settings.json',s);settings=s;return view();},
    async testKey(a){const k=String(a.key||'').trim();if(!k)throw new Error('Enter a Comic Vine API key first.');return lookup.testKey(k);},
    async search(a){const r=getRow(a.id);const meta=Object.assign({},r.meta,a.meta||{});return lookup.search(meta,settings,a.query?String(a.query).trim():undefined);},
@@ -297,9 +304,15 @@ function createHost(opts) {
          if(!history.includes(batch))history.push(batch);
          batch.items.push(item);
          save('undo.json',history);
-         try{safeMove(item.from,item.to);}catch(e){batch.items.pop();if(!batch.items.length)history.splice(history.indexOf(batch),1);save('undo.json',history);throw e;}
+         try{
+           safeMove(item.from,item.to);
+           if(!exists(item.to)){const e=new Error('The renamed file could not be verified.');e.code='RENAME_UNVERIFIED';throw e;}
+         }catch(e){
+           if(e.code!=='RENAME_UNVERIFIED'){batch.items.pop();if(!batch.items.length)history.splice(history.indexOf(batch),1);save('undo.json',history);}
+           throw e;
+         }
          item.pending=false;
-         live.path=item.to;live.error='';transferMemory(item.from,item.to);
+         live.path=item.to;live.error='';live.renamedInSession=true;transferMemory(item.from,item.to);
          save('undo.json',history);persistMemory();
        }catch(e){live.error=e.message;errors.push({name:path.basename(live.path),error:e.message});}
      }
@@ -317,7 +330,7 @@ function createHost(opts) {
          if(st.size!==item.identity.size||(item.identity.ino&&st.ino&&st.ino!==item.identity.ino))throw new Error('The renamed file has changed since this batch.');
          safeMove(item.to,item.from);
          transferMemory(item.to,item.from);
-         const r=rows.find(x=>key(x.path)===key(item.to));if(r){r.path=item.from;r.error='';}
+         const r=rows.find(x=>key(x.path)===key(item.to));if(r){r.path=item.from;r.error='';r.renamedInSession=false;}
          restored++;
        }catch(e){remaining.unshift(item);errors.push({name:path.basename(item.to),error:e.message});}
      }
