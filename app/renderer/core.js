@@ -47,7 +47,8 @@ const ALIASES = {
 const EXT = /\.(cbz|cbr|cb7|cbt|pdf|epub)$/i;
 const DEFAULTS = {
  template:'{series} - {issue} ({publisher}) - {date}', padding:3, dateFormat:'YYYY-MM-DD',
- dateSource:'store_date', recursive:true, online:false, comicVineKey:'', allowIncomplete:true
+ dateSource:'store_date', recursive:true, online:false, comicVineKey:'', allowIncomplete:true,
+ saveLookupCache:true, writeComicInfo:false, metronUser:'', metronPassword:''
 };
 const FIELDS=['series','issue','volume','publisher','date','title'];
 function publisher(s) {
@@ -169,9 +170,19 @@ function titleCase(s) {
 function isReleaseTag(v) {
  return /digital|scan|c2c|dcp|zone|empire|minutemen|son of|fixed|repack|hd|upscaled|web|retail|edition|variant|cover|final|v\d|^\d+|\d{3,4}x/i.test(v);
 }
+function isScannerTag(v) {
+ v=String(v||'').trim();
+ return /^(?:c2c(?:[\s,;+_-].*)?|\d+\s*(?:pg|pgs|pages?|p)|(?:\d+|two|dual|double|multiple|alt|alternate|variant)\s*covers?|(?:\d+\s*)?of\s*\d+|digital(?:[\s_-].*)?|minutemen(?:[\s_-].*)?|zone(?:[\s_-].*)?|dcp(?:[\s_-].*)?|son of ultron(?:[\s_-].*)?|empire|webrip|web-dl|hdrip|upscaled|repack(?:ed)?|fixed|scanned|scan|hybrid|hq|hd|\d{3,4}\s*dpi|\d{3,4}x\d{3,4})$/i.test(v)
+   || /^(?:[\w]+[-_])?(?:empire|dcp|minutemen|c2c|digital)(?:[-_][\w]+)*$/i.test(v);
+}
 function parseFilename(filename) {
  const base=String(filename).split(/[\\/]/).pop();
  let s=base.replace(EXT,'');
+ s=s.replace(/\(([^()]*)\)|\[([^\[\]]*)\]|\{([^{}]*)\}/g,(all,a,b,c)=>{
+   const v=(a!==undefined?a:b!==undefined?b:c)||'';
+   if(publisher(v)||/^(18|19|20|21)\d{2}$/.test(v.trim()))return all;
+   return isScannerTag(v)?' ':all;
+ }).replace(/\s+/g,' ').trim();
  const out={series:'',issue:'',volume:'',publisher:'',date:'',title:''};
  const canonical=s.match(/^(.+?) - (.+?) \(([^()]+)\) - (\d{4}(?:-\d{2}(?:-\d{2})?)?)$/);
  if(canonical && validInputDate(canonical[4]) && /^(?:(?:Annual|TPB|Vol|HC|GN|Omnibus|Compendium|Special)(?:\s+-?\d+(?:\.\d+)?[a-z]*)?|-?\d+(?:\.\d+)?[a-z]*)$/i.test(canonical[2])) {

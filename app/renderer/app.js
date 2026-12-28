@@ -37,7 +37,18 @@ function stat(f,label,n,color){
  const count=C.tabRows(S.rows,f).filter(r=>selected.has(r.id)).length;
  return `<button class="stat ${filter===f?'active':''}" data-filter="${f}" role="tab" aria-selected="${filter===f}"><span class="stat-label"><span><i class="${color}"></i>${label}</span>${S.rows.length?`<small>${count} selected</small>`:''}</span><b>${n}</b></button>`;
 }
-function progressText(){return progress?(progress.type==='scan'?'Reading ':'Looking up ')+progress.current+' / '+progress.total+' — '+progress.name:'Working…';}
+function progressText(){return progress?(progress.type==='scan'?'Reading ':'Looking up ')+progress.current+' / '+progress.total+' — '+progress.name+(progress.type==='lookup'?'…':''):'Working…';}
+function cacheSize(bytes) {
+ bytes=Number(bytes)||0;
+ if(!bytes)return '0 KB';
+ if(bytes<1024)return '<1 KB';
+ if(bytes<1024*1024)return Math.round(bytes/1024)+' KB';
+ return (bytes/1024/1024).toFixed(2)+' MB';
+}
+function cacheHTML() {
+ const c=S.lookupCache||{bytes:0};
+ return '<span id="cacheSize" class="muted">'+esc(cacheSize(c.bytes))+' on disk</span><button type="button" data-a="clearLookupCache" '+(busy?'disabled':'')+'>Clear Cache</button>';
+}
 function render() {
  const active=document.activeElement&&document.activeElement.id;
  const caret=active&&typeof document.activeElement.selectionStart==='number'?document.activeElement.selectionStart:null;
@@ -52,7 +63,7 @@ function render() {
  const scopeLabel=TAB_LABELS[filter]||'All comics';
  $('#app').innerHTML=`
  <header>
-  <div class="brand"><img src="logo.png" alt=""><div><h1>Comic Renamer <span>v1.1.2</span></h1><p>Organize your comic library</p></div></div>
+  <div class="brand"><img src="logo.png" alt=""><div><h1>Comic Renamer <span>v1.1.3</span></h1><p>Organize your comic library</p></div></div>
   <nav><button data-a="undo" ${dis()} ${!S.canUndo?'disabled':''}>↶ Undo Last Batch</button><button data-a="settings" ${dis()}>⚙ Settings</button></nav>
  </header>
  <main>
@@ -71,11 +82,16 @@ function render() {
    ${stat('unchanged','Unchanged',unchanged,'neutral')}
   </section>
   <section class="previewcard">
-   <div class="tablehead"><div><h2>Rename preview <span class="dry">DRY RUN</span></h2><p>Files stay untouched until you choose Rename Selected.</p></div>
+   <div class="tablehead"><div><h2>Rename preview <span class="dry">DRY RUN</span></h2><p>${S.settings.writeComicInfo?'Files stay untouched until you choose Rename Selected. Renaming also writes ComicInfo.xml into CBZ files.':'Files stay untouched until you choose Rename Selected.'}</p></div>
     <div class="tools"><input id="search" type="search" placeholder="Filter comics…" value="${esc(query)}" aria-label="Filter comics">
      <button data-a="lookup" ${dis()} ${!chosen.length?'disabled':''}>Look Up Online${chosen.length?' ('+chosen.length+')':''}</button>
      <button class="${chosen.length>=2?'primary batch-fix-button':''}" data-a="batch" ${dis()} ${!chosen.length?'disabled':''}>Batch Fix Match${chosen.length?' ('+chosen.length+')':''}</button></div></div>
    ${S.rows.length?`<div class="selectionbar"><span id="selectionScope"><b>${chosen.length} selected</b> in ${esc(scopeLabel)}${query?' matching “'+esc(query)+'”':''}<span class="muted"> — ${filter==='all'?'Selection and actions cover all comics.':'Selection and actions affect only this tab.'}</span></span><div class="inline"><button class="link" data-a="selectScope" ${dis()} ${!rows.length||all?'disabled':''}>Select All</button><button class="link" data-a="deselectScope" ${dis()} ${!chosen.length?'disabled':''}>Deselect All</button></div></div>`:''}
+   <div id="lookupProgress" class="lookup-progress ${busy&&progress&&progress.type==='lookup'?'':'hidden'}" role="status" aria-live="polite">
+    <div class="inline between"><b id="lookupProgressText">${esc(progressText())}</b><button class="link" data-a="cancel">Cancel</button></div>
+    <progress id="lookupProgressBar" max="${progress&&progress.total||1}" value="${progress&&progress.current||0}"></progress>
+    <div id="lookupProgressNotice" class="hint">${esc(progress&&progress.notice||'')}</div>
+   </div>
    <div class="tablewrap">
    ${S.rows.length?`
     <table><colgroup><col style="width:42px"><col style="width:25%"><col style="width:28%"><col style="width:10%"><col style="width:10%"><col style="width:9%"><col style="width:12%"><col style="width:82px"></colgroup>
@@ -139,6 +155,7 @@ function openSettings() {
  <h3 class="spaced">Scanning & renaming</h3>
  <label class="settingcheck"><input type="checkbox" id="sRecursive" ${s.recursive?'checked':''}><span><b>Include subfolders</b><small>Scan nested folders on local and network drives.</small></span></label>
  <label class="settingcheck"><input type="checkbox" id="sIncomplete" ${s.allowIncomplete?'checked':''}><span><b>Allow renaming with missing metadata</b><small>Use a clean, shorter filename when the publisher or date is unknown.</small></span></label>
+ <label class="settingcheck"><input type="checkbox" id="sWriteComicInfo" ${s.writeComicInfo?'checked':''}><span><b>Write ComicInfo.xml on rename</b><small>Save metadata inside .cbz files when renaming. Other formats are only renamed. Undo restores filenames, not embedded metadata.</small></span></label>
  </section>
  <section>
  <h3>Online metadata</h3>
@@ -147,8 +164,16 @@ function openSettings() {
  <div class="inline between"><button data-a="testKey">Test API Key</button><button class="link" data-a="help">Get a free Comic Vine key ↗</button></div>
  <div id="keyResult" class="hint"></div>
  <label class="field"><span>Comic Vine publication date</span><select id="sDateSource"><option value="store_date" ${s.dateSource==='store_date'?'selected':''}>Store release date (fallback: cover date)</option><option value="cover_date" ${s.dateSource==='cover_date'?'selected':''}>Cover date (fallback: store release date)</option></select></label>
- <div class="infobox"><b>Free lookup without a key</b><p>Wikipedia and Open Library can fill in the publisher and available publication information. Comic Vine provides the most precise dates for individual issues.</p></div>
- <p class="hint">Your API key is stored only on this computer and is sent only to Comic Vine.</p>
+ <h3 class="spaced">Lookup cache</h3>
+ <label class="settingcheck"><input type="checkbox" id="sSaveLookupCache" ${s.saveLookupCache!==false?'checked':''}><span><b>Save lookup cache to disk</b><small>Reuse online metadata after restarting. Turn off to keep the cache in memory only and remove the saved file.</small></span></label>
+ <div id="lookupCache" class="inline between cachebar">${cacheHTML()}</div>
+ <div class="grid2">
+ <label class="field"><span>Metron username (optional)</span><input id="sMetronUser" type="text" autocomplete="off" value="${esc(s.metronUser||'')}"></label>
+ <label class="field"><span>Metron password or token</span><input id="sMetronPassword" type="password" placeholder="Token: leave username blank" autocomplete="off" value="${esc(s.metronPassword||'')}"></label>
+ </div>
+
+ <div class="infobox"><b>Multiple metadata sources</b><p>Missing details are filled from Grand Comics Database, Metron (account required), Wikipedia, and Open Library. Existing Comic Vine details are kept.</p></div>
+ <p class="hint">Your credentials are stored only on this computer and are sent only to their respective services.</p>
  <h3 class="spaced">Saved publishers</h3>
  <div id="publisherMemory">${publisherMemoryHTML()}</div>
  <h3 class="spaced">Install or run portable</h3>
@@ -157,6 +182,8 @@ function openSettings() {
  </div>`,
  '<button data-a="close">Cancel</button><button class="primary" data-a="saveSettings">Save Settings</button>',true);
  updateSettings();
+ const d=draft;
+ H.call('cacheInfo').then(c=>{if(modal==='settings'&&draft===d){S.lookupCache=c;const el=$('#lookupCache');if(el)el.innerHTML=cacheHTML();}}).catch(()=>{});
 }
 function updateSettings() {
  if(modal!=='settings')return;
@@ -164,6 +191,8 @@ function updateSettings() {
  s.template=$('#sTemplate').value;s.padding=+$('#sPadding').value;s.dateFormat=$('#sDate').value;
  s.recursive=$('#sRecursive').checked;s.allowIncomplete=$('#sIncomplete').checked;s.online=$('#sOnline').checked;
  s.comicVineKey=$('#sKey').value;s.dateSource=$('#sDateSource').value;
+ s.saveLookupCache=$('#sSaveLookupCache').checked;s.writeComicInfo=$('#sWriteComicInfo').checked;
+ s.metronUser=$('#sMetronUser').value;s.metronPassword=$('#sMetronPassword').value;
  $('#settingsPreview').textContent=C.render({series:'Batman',issue:'1',volume:'3',publisher:'DC Comics',date:'2016-06-15',title:'I Am Gotham'},s,'.cbz');
  $('#settingsPreview2').textContent=C.render({series:'Watchmen',issue:'',publisher:'DC Comics',date:'1987'},s,'.cbz');
 }
@@ -242,6 +271,11 @@ function openBatch() {
  $('#modal .dialog').classList.add('batch-dialog');
  updateBatch();
 }
+function batchContext() {
+ const r=draft.chosen;
+ if(!r||r.source!=='ComicVine')return {};
+ return {series:r.meta.series||'',publisher:r.meta.publisher||'',startYear:r.startYear||0};
+}
 function batchOptions() {
  const changes={},sources={};
  for(const f of ['series','publisher','volume','date'])if($('#bUse_'+f).checked) {
@@ -249,7 +283,7 @@ function batchOptions() {
   sources[f]=draft.sources[f]||'Manual';
  }
  const refetch=!!($('#bRefetch')&&$('#bRefetch').checked);
- return {ids:draft.ids,changes,sources,refetchDates:refetch,volumeId:draft.chosen&&draft.chosen.source==='ComicVine'?draft.chosen.volumeId:null};
+ return {ids:draft.ids,changes,sources,refetchDates:refetch,volumeId:draft.chosen&&draft.chosen.source==='ComicVine'?draft.chosen.volumeId:null,context:batchContext()};
 }
 function updateBatch() {
  if(modal!=='batch'||!draft)return;
@@ -312,7 +346,7 @@ async function fetchBatchDates() {
  $('#bDateInfo').textContent='Fetching each issue’s original publication date…';
  setBatchWorking(true);
  try {
-  const res=await H.call('batchDates',{ids:d.ids,volumeId:d.chosen.volumeId});
+  const res=await H.call('batchDates',{ids:d.ids,volumeId:d.chosen.volumeId,context:batchContext()});
   if(draft!==d)return false;
   d.dates=res;d.datesVolume=d.chosen.volumeId;
   $('#bDateInfo').textContent='Found dates for '+Object.keys(res.dates).length+' of '+d.ids.length+' comics.'+(res.missing.length?' Missing dates will keep their current values.':'');
@@ -332,8 +366,9 @@ function chooseBatchMatch(i) {
  draft.sources={publisher:r.source,series:r.source};
  if($('#bRefetch')) {
   $('#bRefetch').disabled=r.source!=='ComicVine';
-  $('#bRefetch').checked=false;
-  $('#bDateInfo').textContent=r.source==='ComicVine'?'Each issue will get its own date from the chosen Comic Vine series.':'Choose a Comic Vine result to enable date lookup.';
+  const manualDate=$('#bUse_date')&&$('#bUse_date').checked;
+  $('#bRefetch').checked=r.source==='ComicVine'&&!manualDate;
+  $('#bDateInfo').textContent=r.source==='ComicVine'?'Each issue will get its own date from the chosen Comic Vine series. Uncheck to keep current dates.':'Choose a Comic Vine result to enable date lookup.';
  }
  document.querySelectorAll('[data-batch-match]').forEach(b=>b.classList.toggle('chosen',+b.dataset.batchMatch===i));
  modalError('');updateBatch();
@@ -357,6 +392,7 @@ async function saveBatch() {
 
 function report(v,verb,count) {
  if(!v)return;
+ if(v.metadataWarnings&&v.metadataWarnings.length){toast(count+' '+verb+'. ComicInfo.xml could not be written for '+v.metadataWarnings.length+' file(s): '+v.metadataWarnings.join('; '),true);return;}
  if(v.errors&&v.errors.length)toast(count+' '+verb+'. '+v.errors.length+' skipped: '+v.errors.map(e=>e.name+' — '+e.error).join('; '),true);
  else toast(count+' '+verb+'.');
 }
@@ -399,6 +435,11 @@ async function handle(a,el) {
   if(v){const box=$('#publisherMemory');if(box)box.innerHTML=publisherMemoryHTML();toast('Saved publisher memory cleared.');}
   return;
  }
+ if(a==='clearLookupCache'){
+  const v=await act('clearLookupCache');
+  if(v){const el=$('#lookupCache');if(el)el.innerHTML=cacheHTML();toast('Lookup cache cleared.');}
+  return;
+ }
  if(a==='settings')return openSettings();
  if(a==='edit')return openEdit(el.dataset.id);
  if(a==='batch')return openBatch();
@@ -412,7 +453,7 @@ async function handle(a,el) {
   const rows=activeSelection().filter(r=>r.canRename);
   if(!rows.length)return;
   draft={ids:rows.map(r=>r.id),expected:Object.fromEntries(rows.map(r=>[r.id,r.proposed]))};
-  showModal('rename','Rename '+rows.length+' comic'+(rows.length===1?'':'s')+'?','Review the changes below. You can undo this batch afterward.',
+  showModal('rename','Rename '+rows.length+' comic'+(rows.length===1?'':'s')+'?',S.settings.writeComicInfo?'Review the changes below. ComicInfo.xml will be written to CBZ files. Undo restores the original filenames.':'Review the changes below. You can undo this batch afterward.',
    '<div class="confirmlist">'+rows.map(r=>`<div><span>${esc(r.name)}</span><b>→ ${esc(r.proposed)}</b></div>`).join('')+'</div>',
    '<button data-a="close">Cancel</button><button class="primary" data-a="confirmRename">Rename Selected</button>');
   return;
@@ -496,6 +537,14 @@ window.addEventListener('drop',async e=>{
  if(paths.length)await act('scan',{paths,append:S.rows.length>0});
 });
 H.onProgress(p=>{progress=p;const el=$('#progressText');if(el)el.textContent=progressText();
+ const banner=$('#lookupProgress');
+ if(banner) {
+  banner.classList.toggle('hidden',p.type!=='lookup');
+  $('#lookupProgressText').textContent=progressText();
+  $('#lookupProgressNotice').textContent=p.notice||'';
+  const bar=$('#lookupProgressBar');bar.max=p.total||1;bar.value=p.current||0;
+ }
+ const bd=$('#bDateInfo');if(modal==='batch'&&draft&&draft.working&&bd&&p.notice)bd.textContent=p.notice;
  const info=$('.footinfo');if(info&&!info.querySelector('[data-a=cancel]')){const b=document.createElement('button');b.className='link';b.dataset.a='cancel';b.textContent='Cancel';info.appendChild(b);}
 });
 (async()=>{await act('state');})();

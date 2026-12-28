@@ -2,6 +2,7 @@
 const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const C=require('./renderer/core');
 const {extract}=require('./archive');
+const {writeComicInfo}=require('./comicinfo-writer');
 const {createLookup,mergeOnline}=require('./lookup');
 const SKIP=/^(\$RECYCLE\.BIN|System Volume Information|@eaDir|#recycle|#snapshot|\.Trash.*|\.recycle)$/i;
 const key=p=>{const r=path.resolve(p);return process.platform==='win32'?r.toLowerCase():r;};
@@ -72,6 +73,9 @@ function safeMove(from,to) {
    e.code='RENAME_UNVERIFIED';throw e;
  }
 }
+function validSource(source) {
+ return typeof source==='string'&&source.split(' + ').every(s=>['ComicVine','GCD','Wikipedia','OpenLibrary','Metron'].includes(s));
+}
 function createHost(opts) {
  const dir=opts.dataDir;fs.mkdirSync(dir,{recursive:true});
  const load=(name,def)=>{try{return JSON.parse(fs.readFileSync(path.join(dir,name),'utf8'));}catch(e){if(e.code==='ENOENT')return def;throw new Error('Cannot read '+name+': '+e.message);}};
@@ -140,8 +144,24 @@ function createHost(opts) {
  let remembered=load('metadata.json',{});
  let history=load('undo.json',[]);
  let rows=[],nextId=1,root='',lastPaths=[],busy=false,cancel=false;
- const lookup=createLookup(opts.fetch||globalThis.fetch);
- const progress=p=>{if(opts.progress)opts.progress(p);};
+ const cacheFile=opts.cacheFile||path.join(dir,'lookup-cache.json');
+ const lookup=createLookup(opts.fetch||globalThis.fetch,{
+   cacheFile,persist:settings.saveLookupCache!==false,
+   paceMs:opts.paceMs!==undefined?opts.paceMs:200,
+   retryMs:opts.retryMs,sleep:opts.sleep
+ });
+ let currentProgress=null;
+ const progress=p=>{currentProgress=p;if(opts.progress)opts.progress(p);};
+ function beginLookup() {
+   lookup.begin({
+     notify:notice=>{if(currentProgress&&currentProgress.type==='lookup')progress(Object.assign({},currentProgress,{notice}));},
+     cancelled:()=>cancel
+   });
+ }
+ function cacheInfo() {
+   let bytes=0;try{bytes=fs.statSync(cacheFile).size;}catch(e){if(e.code!=='ENOENT')throw e;}
+   return {bytes,enabled:settings.saveLookupCache!==false};
+ }
  function validateSettings(input) {
    const s=Object.assign({},settings,input);
    s.template=String(s.template||'').trim();
@@ -153,7 +173,9 @@ function createHost(opts) {
    if(!Number.isInteger(s.padding)||s.padding<1||s.padding>6)throw new Error('Issue padding must be between 1 and 6 digits.');
    if(!['YYYY-MM-DD','YYYY'].includes(s.dateFormat))throw new Error('Invalid date format.');
    if(!['store_date','cover_date'].includes(s.dateSource))throw new Error('Invalid publication date preference.');
-   for(const f of ['recursive','online','allowIncomplete'])s[f]=!!s[f];
+   for(const f of ['recursive','online','allowIncomplete','saveLookupCache','writeComicInfo'])s[f]=!!s[f];
+   s.metronUser=String(s.metronUser||'').trim();
+   s.metronPassword=String(s.metronPassword||'');
    s.comicVineKey=String(s.comicVineKey||'').trim();
    return s;
  }
@@ -182,7 +204,7 @@ function createHost(opts) {
      if(r.error)r.detail=r.error;
      delete r.k;
    }
-   return {rows:result,settings:Object.assign({},settings),publisherMemoryCount:Object.keys(publisherMemory).length,root,canUndo:history.some(b=>b.items.length),undoCount:history.length};
+   return {rows:result,settings:Object.assign({},settings),lookupCache:cacheInfo(),publisherMemoryCount:Object.keys(publisherMemory).length,root,canUndo:history.some(b=>b.items.length),undoCount:history.length};
  }
  function remember(r) {
    if(r.source==='Manual'||r.manual)remembered[key(r.path)]={meta:r.meta,source:r.source};
@@ -233,34 +255,74 @@ function createHost(opts) {
    const v=view();v.warnings=warnings;return v;
  }
  function getRow(id){const r=rows.find(x=>x.id===Number(id));if(!r)throw new Error('File is no longer in the preview.');return r;}
- async function doLookup(ids,automatic=false) {
-   const targets=rows.filter(r=>ids.map(Number).includes(r.id)&&!(automatic&&r.manual));
-   let matched=0;const errors=new Set();cancel=false;
-   for(let i=0;i<targets.length;i++) {
-     if(cancel)break;
-     const r=targets[i];
-     progress({type:'lookup',current:i+1,total:targets.length,name:path.basename(r.path)});
-     const saved=savedPublisher(r.meta.series);
-     const input=Object.assign({},r.meta);
-     if(saved&&!r.xmlPublisher)input.rememberedPublisher=saved.publisher;
-     const res=await lookup.search(input,settings);
-     res.errors.forEach(e=>errors.add(e));
-     const best=res.results.find(c=>c.score>=90);
-     if(best) {
-       const merged=mergeOnline(r.meta,r.source,best);
-       if(saved&&!r.xmlPublisher)merged.publisher=saved.publisher;
-       else if(r.source==='ComicBookInfo'&&r.meta.publisher)merged.publisher=r.meta.publisher;
-       if(JSON.stringify(merged)!==JSON.stringify(r.meta)||r.source!=='ComicInfo.xml') {
-         r.meta=merged;r.source=best.source;r.manual=false;delete remembered[key(r.path)];
-         if(saved&&!r.xmlPublisher)r.publisherSource='Saved Publisher';
-       }
-       matched++;
-     }
-     // Avoid repeatedly waiting for network timeouts when offline.
-     if(!res.results.length&&res.errors.length&&res.errors.every(e=>/Could not reach/.test(e)))break;
+ function seriesGroup(meta) {
+   const series=String(meta.series||'');
+   const annual=/^annual(?:\s|$)/i.test(meta.issue||'')&&!/annual$/i.test(series);
+   return C.seriesKey(annual?series+' Annual':series);
+ }
+ function issueRanges() {
+   const ranges=new Map();
+   for(const r of rows) {
+     const m=String(r.meta.issue||'').trim().match(/^(?:annual\s*)?#?\s*(\d+(?:\.\d+)?)[a-z]*$/i);
+     if(!m)continue;
+     const k=seriesGroup(r.meta),n=parseFloat(m[1]);
+     if(k&&Number.isFinite(n))ranges.set(k,Math.max(ranges.get(k)||0,n));
    }
-   persistMemory();
-   return Object.assign(view(),{matched,lookupErrors:[...errors]});
+   return ranges;
+ }
+ async function doLookup(ids,automatic=false) {
+   const wanted=new Set(ids.map(Number));
+   const targets=rows.filter(r=>wanted.has(r.id)&&!(automatic&&r.manual));
+   let matched=0,current=0;const errors=new Set();cancel=false;
+   const ranges=issueRanges(),groups=new Map();
+   for(const r of targets) {
+     const k=seriesGroup(r.meta);
+     if(!groups.has(k))groups.set(k,[]);
+     groups.get(k).push(r);
+   }
+   beginLookup();
+   try {
+    outer: for(const [k,group] of groups) {
+     if(cancel)break;
+     const inputs=group.map(r=>{
+       const saved=savedPublisher(r.meta.series);
+       const input=Object.assign({},r.meta,{seriesMaxIssue:ranges.get(k)||0});
+       if(saved&&!r.xmlPublisher)input.rememberedPublisher=saved.publisher;
+       return input;
+     });
+     progress({type:'lookup',current:current+1,total:targets.length,name:group[0].meta.series||path.basename(group[0].path)});
+     const prepared=settings.comicVineKey?await lookup.prepareSeries(inputs,settings):null;
+     for(let i=0;i<group.length;i++) {
+       if(cancel)break outer;
+       const r=group[i],input=inputs[i],saved=savedPublisher(r.meta.series);
+       current++;
+       progress({type:'lookup',current,total:targets.length,name:r.meta.series||path.basename(r.path)});
+       const pre=prepared?{results:prepared.results.get(i)||[],error:prepared.errors.get(i)||''}:undefined;
+       const res=await lookup.search(input,settings,undefined,pre);
+       res.errors.forEach(e=>errors.add(e));
+       const best=res.results.find(c=>c.score>=90);
+       if(best) {
+         const merged=mergeOnline(r.meta,r.source,best);
+         if(saved&&!r.xmlPublisher)merged.publisher=saved.publisher;
+         else if(r.source==='ComicBookInfo'&&r.meta.publisher)merged.publisher=r.meta.publisher;
+         if(JSON.stringify(merged)!==JSON.stringify(r.meta)||r.source!=='ComicInfo.xml') {
+           r.meta=merged;r.source=best.source;r.manual=false;delete remembered[key(r.path)];
+           if(saved&&!r.xmlPublisher)r.publisherSource='Saved Publisher';
+         }
+         matched++;
+       }
+       if(current%50===0)lookup.flush();
+       // Avoid repeatedly waiting for network timeouts when offline.
+       if(!res.results.length&&res.errors.length&&res.errors.every(e=>/Could not reach/.test(e)))break outer;
+     }
+    }
+   } finally {
+     lookup.flush();
+     if(lookup.cacheError())errors.add(lookup.cacheError());
+     lookup.end();
+     persistMemory();
+   }
+   return Object.assign(view(),{matched,lookupErrors:[...errors],cancelled:cancel});
  }
  function cleanMeta(input) {
    const out={};
@@ -288,20 +350,30 @@ function createHost(opts) {
      rows=rows.filter(r=>!ids.has(r.id));
      return Object.assign(view(),{removed:ids.size});
    },
-   saveSettings(a){const s=validateSettings(a);save('settings.json',s);settings=s;return view();},
+   saveSettings(a){
+     const s=validateSettings(a);save('settings.json',s);
+     const changed=s.metronUser!==settings.metronUser||s.metronPassword!==settings.metronPassword;
+     settings=s;lookup.setPersistence(s.saveLookupCache);
+     if(changed)lookup.resetMetron();
+     return view();
+   },
+   cacheInfo(){return cacheInfo();},
+   clearLookupCache(){lookup.clearCache();return view();},
    async testKey(a){const k=String(a.key||'').trim();if(!k)throw new Error('Enter a Comic Vine API key first.');return lookup.testKey(k);},
    async search(a){
      const r=getRow(a.id);const meta=Object.assign({},r.meta,a.meta||{});
      const query=a.query?String(a.query).trim():undefined;
      const saved=savedPublisher(query||meta.series);
      if(saved&&!r.xmlPublisher)meta.rememberedPublisher=saved.publisher;
-     return lookup.search(meta,settings,query);
+     if(!query||C.seriesKey(query)===seriesGroup(r.meta)||C.seriesKey(query)===C.seriesKey(r.meta.series))meta.seriesMaxIssue=issueRanges().get(seriesGroup(r.meta))||0;
+     cancel=false;beginLookup();
+     try{return await lookup.search(meta,settings,query);}finally{lookup.end();}
    },
    lookup(a){return doLookup(a.ids||rows.map(r=>r.id));},
    edit(a) {
      const r=getRow(a.id),meta=cleanMeta(a.meta);
      const originalSeries=r.meta.series;
-     r.meta=meta;r.source=a.source==='ComicVine'?'ComicVine':['Wikipedia','OpenLibrary','Metron'].includes(a.source)?a.source:'Manual';
+     r.meta=meta;r.source=validSource(a.source)?a.source:'Manual';
      r.manual=true;r.error='';delete r.publisherSource;remember(r);persistMemory();
      if(meta.publisher) {
        const entries=[];
@@ -334,11 +406,15 @@ function createHost(opts) {
    async batchSearch(a) {
      const ids=(a.ids||[]).map(Number);if(!ids.length)throw new Error('Select at least one file.');
      ids.forEach(getRow);
-     return lookup.batchSearch(a.query,settings);
+     const ranges=issueRanges();
+     const max=Math.max(0,...ids.map(getRow).filter(r=>C.seriesKey(r.meta.series)===C.seriesKey(a.query)||seriesGroup(r.meta)===C.seriesKey(a.query)).map(r=>ranges.get(seriesGroup(r.meta))||0));
+     cancel=false;beginLookup();
+     try{return await lookup.batchSearch(a.query,settings,max);}finally{lookup.end();}
    },
    async batchDates(a) {
      const items=(a.ids||[]).map(getRow);
-     return lookup.volumeDates(a.volumeId,items,settings);
+     cancel=false;beginLookup();
+     try{return await lookup.volumeDates(a.volumeId,items,settings,a.context||{});}finally{lookup.end();}
    },
    async batchFix(a) {
      const ids=[...new Set((a.ids||[]).map(Number))];
@@ -354,8 +430,11 @@ function createHost(opts) {
      if('publisher'in changes)changes.publisher=C.normalizePublisher(changes.publisher);
      if(a.refetchDates&&'date'in changes)throw new Error('Choose either a manual publication date or Comic Vine issue dates.');
      let fetched={dates:{},missing:[]};
-     if(a.refetchDates)fetched=await lookup.volumeDates(a.volumeId,items,settings);
-     const allowed=['ComicVine','Wikipedia','OpenLibrary','Metron','Manual'];
+     if(a.refetchDates) {
+       cancel=false;beginLookup();
+       try{fetched=await lookup.volumeDates(a.volumeId,items,settings,a.context||{});}finally{lookup.end();}
+     }
+     const allowed=['ComicVine','GCD','Wikipedia','OpenLibrary','Metron','Manual'];
      const entries=[];
      for(const r of items) {
        const originalSeries=r.meta.series;
@@ -365,7 +444,7 @@ function createHost(opts) {
          sources.push(allowed.includes(src)?src:'Manual');
        }
        Object.assign(r.meta,changes);
-       if(a.refetchDates&&fetched.dates[r.id]){r.meta.date=fetched.dates[r.id];sources.push('ComicVine');}
+       if(a.refetchDates&&fetched.dates[r.id]){r.meta.date=fetched.dates[r.id];sources.push(fetched.dateSources&&fetched.dateSources[r.id]||'ComicVine');}
        if(sources.length) {
          r.source=sources.find(src=>src!=='Manual')||'Manual';
          r.manual=true;r.error='';remember(r);
@@ -403,7 +482,8 @@ function createHost(opts) {
      return view();
    },
    rename(a) {
-     const ids=new Set((a.ids||[]).map(Number)),batch={time:new Date().toISOString(),items:[]},errors=[];
+     const ids=new Set((a.ids||[]).map(Number)),batch={time:new Date().toISOString(),items:[]},errors=[],metadataWarnings=[];
+     let metadataWritten=0;
      const initial=view();
      for(const r of initial.rows) {
        if(!ids.has(r.id))continue;
@@ -425,10 +505,16 @@ function createHost(opts) {
          }
          item.pending=false;
          live.path=item.to;live.error='';live.renamedInSession=true;transferMemory(item.from,item.to);
+         if(settings.writeComicInfo&&/\.cbz$/i.test(item.to)) {
+           try {
+             const written=writeComicInfo(item.to,live.meta);
+             if(written.written){item.identity=identity(item.to);metadataWritten++;}
+           }catch(e){metadataWarnings.push(path.basename(item.to)+': '+e.message);}
+         }
          save('undo.json',history);persistMemory();
        }catch(e){live.error=e.message;errors.push({name:path.basename(live.path),error:e.message});}
      }
-     return Object.assign(view(),{renamed:batch.items.length,errors});
+     return Object.assign(view(),{renamed:batch.items.length,errors,metadataWritten,metadataWarnings});
    },
    undo() {
      const batch=history[history.length-1];
