@@ -48,8 +48,17 @@ const EXT = /\.(cbz|cbr|cb7|cbt|pdf|epub)$/i;
 const DEFAULTS = {
  template:'{series} - {issue} ({publisher}) - {date}', padding:3, dateFormat:'YYYY-MM-DD',
  dateSource:'store_date', recursive:true, online:false, comicVineKey:'', allowIncomplete:true,
- saveLookupCache:true, writeComicInfo:false, metronUser:'', metronPassword:''
+ saveLookupCache:true, writeComicInfo:false, metronUser:'', metronPassword:'',
+ outputDir:'', unknownPublisherFolder:'_Unknown Publisher', unknownYearFolder:'_Unknown Year',
+ unknownDecadeFolder:'_Unknown Decade', removeEmptyFolders:false, gcdDbPath:''
 };
+const VALID_TOKENS=['series','issue','volume','publisher','date','year','decade','letter','title'];
+const FOLDER_PRESETS=[
+ {id:'flat',label:'Flat (same folder)',template:'{series} - {issue} ({publisher}) - {date}'},
+ {id:'pub-year',label:'Publisher / Year',template:'{publisher}/{year}/{series} - {issue} ({publisher}) - {date}'},
+ {id:'pub-series',label:'Publisher / Series',template:'{publisher}/{series}/{series} - {issue} ({publisher}) - {date}'},
+ {id:'pub-letter-series',label:'Publisher / Letter / Series',template:'{publisher}/{letter}/{series}/{series} - {issue} ({publisher}) - {date}'}
+];
 const FIELDS=['series','issue','volume','publisher','date','title'];
 function publisher(s) {
  const k=String(s||'').toLowerCase().replace(/[._]/g,' ').replace(/!/g,'').replace(/\s+/g,' ').trim();
@@ -118,15 +127,38 @@ function clean(s) {
  s=s.replace(/^\s*(?:[-–—]\s*)+/,'').replace(/(?:\s*[-–—])+\s*$/,'');
  return s.replace(/\s+/g,' ').replace(/[. ]+$/g,'').trim();
 }
-function render(meta,settings={},ext='.cbz') {
- const st=Object.assign({},DEFAULTS,settings);
+function seriesLetter(series) {
+ let s=String(series||'').trim().replace(/^(?:the|an?)\s+/i,'').trim();
+ const m=s.match(/[a-z0-9]/i);
+ if(!m)return '#';
+ return /[a-z]/i.test(m[0])?m[0].toUpperCase():'#';
+}
+function yearDecade(year) {
+ const y=String(year||'').trim();
+ if(!/^\d{4}$/.test(y))return '';
+ return y.slice(0,3)+'0s';
+}
+function sanitizeFolderSegment(s) {
+ let v=clean(sanitize(s));
+ if(!v||v==='.'||v==='..')return '';
+ if(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(v))v='_'+v;
+ return v;
+}
+function buildTokenValues(meta,st) {
  let d=normalizeDate(meta.date)||'';
- if(st.dateFormat==='YYYY'&&d)d=d.slice(0,4);
+ const fullYear=d.slice(0,4);
+ if(st.dateFormat==='YYYY'&&d)d=fullYear;
  const vals={};
  for(const f of FIELDS)vals[f]=sanitize(meta[f]);
  vals.issue=sanitize(formatIssue(meta.issue,st.padding));
- vals.date=d;vals.year=d.slice(0,4);
- const t=String(st.template||DEFAULTS.template).replace(/([\[(])([^()\[\]]*)([\])])/g,(all,a,inner)=>{
+ vals.date=d;
+ vals.year=fullYear;
+ vals.decade=yearDecade(fullYear);
+ vals.letter=seriesLetter(meta.series);
+ return vals;
+}
+function renderFilenameSegment(tpl,vals,meta,ext) {
+ const t=String(tpl||DEFAULTS.template).replace(/([\[(])([^()\[\]]*)([\])])/g,(all,a,inner)=>{
    const toks=[...inner.matchAll(/\{(\w+)\}/g)];
    return toks.length&&toks.every(m=>!vals[m[1]])?'':all;
  });
@@ -151,11 +183,84 @@ function render(meta,settings={},ext='.cbz') {
      if(j>=0)rendered.splice(j,1);
    }
  }
-  let name=clean(sanitize(rendered.join(' - ')))||'Untitled Comic';
+ let name=clean(sanitize(rendered.join(' - ')))||'Untitled Comic';
+ const suffix=meta&&meta.suffix?clean(sanitize(meta.suffix)):'';
+ if(suffix)name=name+' ('+suffix+')';
  if(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name))name='_'+name;
  const max=Math.max(20,240-ext.length);
  if(name.length>max)name=clean(name.slice(0,max).replace(/[\uD800-\uDBFF]$/,''));
  return name+ext;
+}
+function renderFolderSegment(seg,vals,st) {
+ const toks=[...seg.matchAll(/\{(\w+)\}/g)].map(m=>m[1]);
+ if(toks.length&&toks.every(k=>!vals[k])) {
+   if(toks.includes('publisher'))return sanitizeFolderSegment(st.unknownPublisherFolder||'_Unknown Publisher');
+   if(toks.includes('year'))return sanitizeFolderSegment(st.unknownYearFolder||'_Unknown Year');
+   if(toks.includes('decade'))return sanitizeFolderSegment(st.unknownDecadeFolder||'_Unknown Decade');
+   if(toks.includes('series'))return '_Unknown Series';
+   return '';
+ }
+ return sanitizeFolderSegment(seg.replace(/\{(\w+)\}/g,(all,k)=>Object.prototype.hasOwnProperty.call(vals,k)?vals[k]:''));
+}
+function renderPath(meta,settings={},ext='.cbz') {
+ const st=Object.assign({},DEFAULTS,settings);
+ const vals=buildTokenValues(meta||{},st);
+ const raw=String(st.template||DEFAULTS.template).trim();
+ let absolutePrefix='',rest=raw,sep='/';
+ const winDrive=rest.match(/^([A-Za-z]:[\\/])/);
+ const unc=rest.match(/^(\\\\[^\\]+\\[^\\]+\\?)/);
+ if(unc) {
+   absolutePrefix=unc[1].endsWith('\\')?unc[1]:unc[1]+'\\';
+   rest=rest.slice(unc[1].length);sep='\\';
+ } else if(winDrive) {
+   absolutePrefix=winDrive[1];
+   rest=rest.slice(winDrive[1].length);sep=winDrive[1].endsWith('\\')?'\\':'/';
+ } else if(rest.startsWith('/')) {
+   absolutePrefix='/';rest=rest.slice(1);sep='/';
+ } else if(rest.includes('\\')&&!rest.includes('/')) {
+   sep='\\';
+ }
+ const parts=rest.split(/[\\/]+/).filter(p=>p.length>0);
+ if(!parts.length) {
+   const filename=renderFilenameSegment(DEFAULTS.template,vals,meta,ext);
+   return {absolutePrefix,folders:[],filename,relativePath:filename,hasFolders:!!absolutePrefix,displayPath:absolutePrefix+filename};
+ }
+ const fileTpl=parts.pop();
+ const folders=parts.map(seg=>renderFolderSegment(seg,vals,st)).filter(Boolean);
+ const filename=renderFilenameSegment(fileTpl,vals,meta,ext);
+ const relativePath=folders.length?folders.join('/')+'/'+filename:filename;
+ const displayRel=folders.length?folders.join(sep)+sep+filename:filename;
+ const hasFolders=folders.length>0||!!absolutePrefix;
+ return {absolutePrefix,folders,filename,relativePath,hasFolders,displayPath:absolutePrefix+displayRel};
+}
+function render(meta,settings={},ext='.cbz') {
+ return renderPath(meta,settings,ext).displayPath;
+}
+function detectVariantTags(filename) {
+ const s=String(filename||'');
+ const tags=[],seen=new Set();
+ const add=label=>{const k=label.toLowerCase();if(!seen.has(k)){seen.add(k);tags.push(label);}};
+ const checks=[
+   [/\bc2c\b/i,'c2c'],
+   [/\b(\d+)\s*covers?\b/i,m=>m[1]+' covers'],
+   [/\b(?:dual|double|two)\s*covers?\b/i,'2 covers'],
+   [/\bmultiple\s*covers?\b/i,'Multiple covers'],
+   [/\b(?:variant|alt|alternate)\s*cover\b/i,'Variant Cover'],
+   [/\bvariant\b/i,'Variant'],
+   [/\bdirector'?s\s*cut\b/i,"Director's Cut"],
+   [/\bdigital(?:-hd)?\b/i,'Digital'],
+   [/\b(?:repack|repacked)\b/i,'Repack'],
+   [/\bfixed\b/i,'Fixed'],
+   [/\bupscaled\b/i,'Upscaled'],
+   [/\bhybrid\b/i,'Hybrid'],
+   [/\bhd\b/i,'HD'],
+   [/\b(\d+)\s*(?:pg|pgs|pages)\b/i,m=>m[1]+'pg']
+ ];
+ for(const [re,val] of checks) {
+   const m=s.match(re);
+   if(m)add(typeof val==='function'?val(m):val);
+ }
+ return tags;
 }
 const MONTHS=['january','february','march','april','may','june','july','august','september','october','november','december'];
 function titleCase(s) {
@@ -329,6 +434,6 @@ function setSelection(rows,selected,filter,query,value,id) {
  return selected;
 }
 
-const api={PUBLISHERS,EXT,DEFAULTS,FIELDS,publisher,normalizePublisher,publisherKind,seriesKey,tabRows,visibleRows,selectedRows,setSelection,date,normalizeDate,validInputDate,decode,parseComicInfo,formatIssue,sanitize,render,parseFilename};
+const api={PUBLISHERS,EXT,DEFAULTS,VALID_TOKENS,FOLDER_PRESETS,FIELDS,publisher,normalizePublisher,publisherKind,seriesKey,seriesLetter,yearDecade,detectVariantTags,tabRows,visibleRows,selectedRows,setSelection,date,normalizeDate,validInputDate,decode,parseComicInfo,formatIssue,sanitize,renderPath,render,parseFilename};
 if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.ComicCore=api;
 })(typeof globalThis!=='undefined'?globalThis:this);

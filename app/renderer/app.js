@@ -3,6 +3,8 @@ const C=window.ComicCore,H=window.ComicHost;
 let S={rows:[],settings:Object.assign({},C.DEFAULTS),root:'',canUndo:false};
 let installInfo=null,installWorking=false;
 let selected=new Set(),busy=false,filter='all',query='',modal=null,draft=null,progress=null,toastTimer;
+const coverClientCache=new Map();
+let hoverTimer=null,hoverRowId=null,conflictGroups=null,conflictsLoading=false;
 const $=s=>document.querySelector(s);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const slug=s=>String(s).toLowerCase().replace(/[^a-z0-9]/g,'');
@@ -14,6 +16,8 @@ function accept(v,reset=false) {
   if(reset)selected=new Set();
   for(const id of [...selected])if(!S.rows.some(r=>r.id===id))selected.delete(id);
   for(const r of S.rows)if(!old.has(r.id)||reset){if(r.canRename)selected.add(r.id);}
+  conflictGroups=null;
+  if(filter==='conflict'&&S.rows.some(r=>r.status==='Conflict'))loadConflictDetails();
  }
 }
 async function act(method,args={},opts={}) {
@@ -37,7 +41,14 @@ function stat(f,label,n,color){
  const count=C.tabRows(S.rows,f).filter(r=>selected.has(r.id)).length;
  return `<button class="stat ${filter===f?'active':''}" data-filter="${f}" role="tab" aria-selected="${filter===f}"><span class="stat-label"><span><i class="${color}"></i>${label}</span>${S.rows.length?`<small>${count} selected</small>`:''}</span><b>${n}</b></button>`;
 }
-function progressText(){return progress?(progress.type==='scan'?'Reading ':'Looking up ')+progress.current+' / '+progress.total+' — '+progress.name+(progress.type==='lookup'?'…':''):'Working…';}
+function formatBytes(b){b=Number(b)||0;if(!b)return '0 B';if(b<1024)return b+' B';if(b<1024*1024)return (b/1024).toFixed(1)+' KB';return (b/1024/1024).toFixed(1)+' MB';}
+function progressText(){
+ if(!progress)return 'Working…';
+ if(progress.type==='scan')return 'Reading '+progress.current+' / '+progress.total+' — '+progress.name;
+ if(progress.type==='rename')return 'Renaming '+progress.current+' / '+progress.total+' — '+progress.name+'…';
+ if(progress.type==='gcd')return 'Extracting GCD database ('+progress.current+'%) — '+progress.name+'…';
+ return 'Looking up '+progress.current+' / '+progress.total+' — '+progress.name+'…';
+}
 function cacheSize(bytes) {
  bytes=Number(bytes)||0;
  if(!bytes)return '0 KB';
@@ -63,7 +74,7 @@ function render() {
  const scopeLabel=TAB_LABELS[filter]||'All comics';
  $('#app').innerHTML=`
  <header>
-  <div class="brand"><img src="logo.png" alt=""><div><h1>Comic Renamer <span>v1.1.3</span></h1><p>Organize your comic library</p></div></div>
+  <div class="brand"><img src="logo.png" alt=""><div><h1>Comic Renamer <span>v1.1.4</span></h1><p>Organize your comic library</p></div></div>
   <nav><button data-a="undo" ${dis()} ${!S.canUndo?'disabled':''}>↶ Undo Last Batch</button><button data-a="settings" ${dis()}>⚙ Settings</button></nav>
  </header>
  <main>
@@ -87,27 +98,27 @@ function render() {
      <button data-a="lookup" ${dis()} ${!chosen.length?'disabled':''}>Look Up Online${chosen.length?' ('+chosen.length+')':''}</button>
      <button class="${chosen.length>=2?'primary batch-fix-button':''}" data-a="batch" ${dis()} ${!chosen.length?'disabled':''}>Batch Fix Match${chosen.length?' ('+chosen.length+')':''}</button></div></div>
    ${S.rows.length?`<div class="selectionbar"><span id="selectionScope"><b>${chosen.length} selected</b> in ${esc(scopeLabel)}${query?' matching “'+esc(query)+'”':''}<span class="muted"> — ${filter==='all'?'Selection and actions cover all comics.':'Selection and actions affect only this tab.'}</span></span><div class="inline"><button class="link" data-a="selectScope" ${dis()} ${!rows.length||all?'disabled':''}>Select All</button><button class="link" data-a="deselectScope" ${dis()} ${!chosen.length?'disabled':''}>Deselect All</button></div></div>`:''}
-   <div id="lookupProgress" class="lookup-progress ${busy&&progress&&progress.type==='lookup'?'':'hidden'}" role="status" aria-live="polite">
+   <div id="lookupProgress" class="lookup-progress ${busy&&progress&&(progress.type==='lookup'||progress.type==='rename'||progress.type==='gcd')?'':'hidden'}" role="status" aria-live="polite">
     <div class="inline between"><b id="lookupProgressText">${esc(progressText())}</b><button class="link" data-a="cancel">Cancel</button></div>
     <progress id="lookupProgressBar" max="${progress&&progress.total||1}" value="${progress&&progress.current||0}"></progress>
     <div id="lookupProgressNotice" class="hint">${esc(progress&&progress.notice||'')}</div>
    </div>
    <div class="tablewrap">
-   ${S.rows.length?`
+   ${S.rows.length?(filter==='conflict'&&rows.length?renderConflictsHTML(rows):`
     <table><colgroup><col style="width:42px"><col style="width:25%"><col style="width:28%"><col style="width:10%"><col style="width:10%"><col style="width:9%"><col style="width:12%"><col style="width:82px"></colgroup>
     <thead><tr><th><input type="checkbox" id="selectAll" aria-label="Select all visible comics" title="Select or deselect comics in ${esc(scopeLabel)}" ${all?'checked':''} ${dis()}></th><th>Original Filename</th><th>Proposed New Name</th><th>Metadata Source</th><th>Publisher</th><th>Original Date</th><th>Status</th><th></th></tr></thead>
     <tbody>${rows.map(r=>`
      <tr class="${selected.has(r.id)?'selected':''}">
       <td><input type="checkbox" data-select="${r.id}" aria-label="Select ${esc(r.name)}" ${selected.has(r.id)?'checked':''} ${dis()}></td>
-      <td><div class="original" title="${esc(r.path)}">${esc(r.name)}</div>${r.path.slice(0,r.path.length-r.name.length-1)!==S.root?`<div class="sub nested">${esc(parentLabel(r.path))}</div>`:''}</td>
-      <td><div class="proposed" title="${esc(r.proposed)}">${esc(r.proposed)}</div></td>
+      <td><div class="original has-cover" data-cover-id="${r.id}" title="${esc(r.path)}">${esc(r.name)}</div>${r.path.slice(0,r.path.length-r.name.length-1)!==S.root?`<div class="sub nested">${esc(parentLabel(r.path))}</div>`:''}</td>
+      <td>${r.proposedFolder?`<div class="proposed-folder" title="${esc(r.target||r.proposed)}">📁 ${esc(r.proposedFolder)}/</div>`:''}<div class="proposed" title="${esc(r.proposed)}">${esc(r.proposedName||r.proposed)}</div></td>
       <td><span class="badge ${slug(r.source)}" title="${esc(r.warning)}">${esc(r.source)}</span></td>
       <td>${r.meta.publisher?esc(r.meta.publisher):'<span class="muted">—</span>'}</td>
       <td class="date">${r.meta.date?esc(r.meta.date):'<span class="muted">—</span>'}</td>
       <td><span class="status ${statusClass(r.status)}" title="${esc(r.detail)}"><i></i>${esc(r.status)}</span>${r.error?'<div class="error">'+esc(r.error)+'</div>':''}</td>
       <td><div class="row-actions"><button class="edit" data-a="edit" data-id="${r.id}" ${dis()}>Edit</button><button class="edit" data-a="reveal" data-id="${r.id}" title="Show in Folder" aria-label="Show in Folder" ${dis()}>Reveal</button></div></td>
      </tr>`).join('')}</tbody></table>
-     ${!rows.length?'<div class="noresults">No comics match this filter.</div>':''}`
+     ${!rows.length?'<div class="noresults">No comics match this filter.</div>':''}`)
    :`<div class="empty"><img src="logo.png" alt=""><h2>Bring your comic collection into order</h2><p>Drop .cbz, .cbr, .cb7, .cbt, .pdf or .epub files here.<br>Comic Renamer reads embedded metadata first, then the filename.</p><button class="primary" data-a="pick" ${dis()}>Choose a Comic Folder</button></div>`}
    </div>
    <div class="tablefoot"><span>${rows.length} of ${S.rows.length} comics shown</span><div class="inline"><button class="edit" data-a="removeRenamed" title="Remove already-renamed comics from this list (files stay on disk)" ${dis()} ${!S.rows.some(r=>r.status==='Unchanged'||r.renamedInSession)?'disabled':''}>Remove Renamed</button>${S.rows.length?'<button class="link" data-a="rescan" '+dis()+'>Rescan</button><button class="link" data-a="clear" '+dis()+'>Clear list</button>':''}</div></div>
@@ -137,43 +148,62 @@ function publisherMemoryHTML() {
  const n=S.publisherMemoryCount||0;
  return `<div class="inline between"><p class="hint" style="margin:0">${n?n+' series '+(n===1?'has':'have')+' a saved publisher.':'Publishers you save in Edit or Batch Fix Match are remembered for future scans.'}</p><button data-a="clearPublisherMemory" ${!n||busy?'disabled':''}>Clear saved publisher memory</button></div>`;
 }
+function gcdStatusHTML() {
+ const g=S.gcdStatus||{connected:false,seriesCount:0,issueCount:0};
+ const pill=g.connected?'<span class="gcd-pill ok">Connected — '+g.seriesCount.toLocaleString()+' series, '+g.issueCount.toLocaleString()+' issues</span>':'<span class="gcd-pill off">Not configured</span>';
+ return `<div class="gcd-status"><b>Local GCD SQLite</b>${pill}</div>
+  ${g.connected?`<div class="hint" style="margin:0;word-break:break-all">${esc(g.dbPath)}</div>`:'<div class="hint" style="margin:0">Download the free SQLite dump from comics.org for instant, unlimited offline lookups with zero rate limits.</div>'}
+  <div class="inline" style="flex-wrap:wrap">
+   <button type="button" data-a="openGcdDownload">Open comics.org/download ↗</button>
+   <button type="button" class="primary" data-a="pickGcdFile" ${busy?'disabled':''}>Import .zip or .db</button>
+   ${g.connected?`<button type="button" class="warn" data-a="disconnectGcd" ${busy?'disabled':''}>Disconnect</button>`:''}
+  </div>`;
+}
 function openSettings() {
  draft={settings:Object.assign({},S.settings)};
  const s=draft.settings;
- showModal('settings','Settings','Customize filenames and metadata lookup.',`
+ showModal('settings','Settings','Customize filenames, folder organization, and metadata lookup.',`
  <div class="settingsgrid">
  <section>
- <h3>Filename format</h3>
- ${field('sTemplate','Template',s.template)}
- <div class="chips">${['series','issue','volume','publisher','date','year','title'].map(t=>`<button class="chip token" data-token="${t}">{${t}}</button>`).join('')}<button class="link" data-a="resetTemplate">Reset</button></div>
+ <h3>Filename & folder format</h3>
+ ${field('sTemplate','Template (use / or \\ to organize into folders)',s.template)}
+ <div class="chips">${C.VALID_TOKENS.map(t=>`<button type="button" class="chip token" data-token="${t}">{${t}}</button>`).join('')}<button type="button" class="link" data-a="resetTemplate">Reset</button></div>
+ <div class="preset-row"><span class="muted" style="font-size:12px;align-self:center">Presets:</span>${C.FOLDER_PRESETS.map(p=>`<button type="button" class="chip" data-preset="${esc(p.template)}">${esc(p.label)}</button>`).join('')}</div>
+ <label class="field"><span>Output base folder (optional — where relative folders are created)</span><div class="inline"><input id="sOutputDir" type="text" value="${esc(s.outputDir||'')}" placeholder="Blank = inside scanned folder"><button type="button" data-a="pickOutputFolder">Choose Folder</button>${s.outputDir?'<button type="button" data-a="clearOutputFolder">Clear</button>':''}</div></label>
+ <details class="settings-sub"><summary>Fallback folder names when metadata is missing</summary>
+  <div class="fallback-grid">
+   ${field('sUnkPub','Unknown Publisher',s.unknownPublisherFolder||'_Unknown Publisher')}
+   ${field('sUnkYear','Unknown Year',s.unknownYearFolder||'_Unknown Year')}
+   ${field('sUnkDecade','Unknown Decade',s.unknownDecadeFolder||'_Unknown Decade')}
+  </div>
+ </details>
  <div class="live"><div class="eyebrow">LIVE PREVIEW</div><div id="settingsPreview"></div><div id="settingsPreview2" class="muted"></div></div>
  <div class="grid2">
  <label class="field"><span>Issue number padding</span><select id="sPadding">${[1,2,3,4,5,6].map(n=>`<option value="${n}" ${s.padding===n?'selected':''}>${n} digit${n===1?'':'s'} — ${'1'.padStart(n,'0')}</option>`).join('')}</select></label>
  <label class="field"><span>Publication date format</span><select id="sDate"><option value="YYYY-MM-DD" ${s.dateFormat==='YYYY-MM-DD'?'selected':''}>YYYY-MM-DD — full date</option><option value="YYYY" ${s.dateFormat==='YYYY'?'selected':''}>YYYY — year only</option></select></label>
  </div>
- <p class="hint">Missing fields are omitted automatically. Partial dates retain only the precision available.</p>
  <h3 class="spaced">Scanning & renaming</h3>
  <label class="settingcheck"><input type="checkbox" id="sRecursive" ${s.recursive?'checked':''}><span><b>Include subfolders</b><small>Scan nested folders on local and network drives.</small></span></label>
  <label class="settingcheck"><input type="checkbox" id="sIncomplete" ${s.allowIncomplete?'checked':''}><span><b>Allow renaming with missing metadata</b><small>Use a clean, shorter filename when the publisher or date is unknown.</small></span></label>
- <label class="settingcheck"><input type="checkbox" id="sWriteComicInfo" ${s.writeComicInfo?'checked':''}><span><b>Write ComicInfo.xml on rename</b><small>Save metadata inside .cbz files when renaming. Other formats are only renamed. Undo restores filenames, not embedded metadata.</small></span></label>
+ <label class="settingcheck"><input type="checkbox" id="sRemoveEmpty" ${s.removeEmptyFolders?'checked':''}><span><b>Remove empty source folders after moving</b><small>Clean up emptied subfolders after organizing files (never deletes the scanned root).</small></span></label>
+ <label class="settingcheck"><input type="checkbox" id="sWriteComicInfo" ${s.writeComicInfo?'checked':''}><span><b>Write ComicInfo.xml on rename</b><small>Save metadata inside .cbz files when renaming. Other formats are only renamed.</small></span></label>
  </section>
  <section>
- <h3>Online metadata</h3>
+ <h3>Local Grand Comics Database (comics.org)</h3>
+ <div id="gcdBox" class="gcd-box">${gcdStatusHTML()}</div>
+ <h3 class="spaced">Online metadata</h3>
  <label class="settingcheck"><input type="checkbox" id="sOnline" ${s.online?'checked':''}><span><b>Look up metadata when scanning</b><small>Otherwise, use Look Up Online whenever you need it.</small></span></label>
- <label class="field"><span>Comic Vine API key</span><div class="inline"><input id="sKey" type="password" autocomplete="off" value="${esc(s.comicVineKey)}" placeholder="Optional — enter your free API key"><button data-a="toggleKey">Show</button></div></label>
- <div class="inline between"><button data-a="testKey">Test API Key</button><button class="link" data-a="help">Get a free Comic Vine key ↗</button></div>
+ <label class="field"><span>Comic Vine API key</span><div class="inline"><input id="sKey" type="password" autocomplete="off" value="${esc(s.comicVineKey)}" placeholder="Optional — enter your free API key"><button type="button" data-a="toggleKey">Show</button></div></label>
+ <div class="inline between"><button type="button" data-a="testKey">Test API Key</button><button type="button" class="link" data-a="help">Get a free Comic Vine key ↗</button></div>
  <div id="keyResult" class="hint"></div>
  <label class="field"><span>Comic Vine publication date</span><select id="sDateSource"><option value="store_date" ${s.dateSource==='store_date'?'selected':''}>Store release date (fallback: cover date)</option><option value="cover_date" ${s.dateSource==='cover_date'?'selected':''}>Cover date (fallback: store release date)</option></select></label>
  <h3 class="spaced">Lookup cache</h3>
- <label class="settingcheck"><input type="checkbox" id="sSaveLookupCache" ${s.saveLookupCache!==false?'checked':''}><span><b>Save lookup cache to disk</b><small>Reuse online metadata after restarting. Turn off to keep the cache in memory only and remove the saved file.</small></span></label>
+ <label class="settingcheck"><input type="checkbox" id="sSaveLookupCache" ${s.saveLookupCache!==false?'checked':''}><span><b>Save lookup cache to disk</b><small>Reuse online metadata after restarting. Turn off to keep the cache in memory only.</small></span></label>
  <div id="lookupCache" class="inline between cachebar">${cacheHTML()}</div>
  <div class="grid2">
  <label class="field"><span>Metron username (optional)</span><input id="sMetronUser" type="text" autocomplete="off" value="${esc(s.metronUser||'')}"></label>
  <label class="field"><span>Metron password or token</span><input id="sMetronPassword" type="password" placeholder="Token: leave username blank" autocomplete="off" value="${esc(s.metronPassword||'')}"></label>
  </div>
-
- <div class="infobox"><b>Multiple metadata sources</b><p>Missing details are filled from Grand Comics Database, Metron (account required), Wikipedia, and Open Library. Existing Comic Vine details are kept.</p></div>
- <p class="hint">Your credentials are stored only on this computer and are sent only to their respective services.</p>
  <h3 class="spaced">Saved publishers</h3>
  <div id="publisherMemory">${publisherMemoryHTML()}</div>
  <h3 class="spaced">Install or run portable</h3>
@@ -189,12 +219,21 @@ function updateSettings() {
  if(modal!=='settings')return;
  const s=draft.settings;
  s.template=$('#sTemplate').value;s.padding=+$('#sPadding').value;s.dateFormat=$('#sDate').value;
- s.recursive=$('#sRecursive').checked;s.allowIncomplete=$('#sIncomplete').checked;s.online=$('#sOnline').checked;
+ s.outputDir=$('#sOutputDir').value;
+ s.unknownPublisherFolder=$('#sUnkPub').value;
+ s.unknownYearFolder=$('#sUnkYear').value;
+ s.unknownDecadeFolder=$('#sUnkDecade').value;
+ s.recursive=$('#sRecursive').checked;s.allowIncomplete=$('#sIncomplete').checked;
+ s.removeEmptyFolders=$('#sRemoveEmpty').checked;
+ s.online=$('#sOnline').checked;
  s.comicVineKey=$('#sKey').value;s.dateSource=$('#sDateSource').value;
  s.saveLookupCache=$('#sSaveLookupCache').checked;s.writeComicInfo=$('#sWriteComicInfo').checked;
  s.metronUser=$('#sMetronUser').value;s.metronPassword=$('#sMetronPassword').value;
- $('#settingsPreview').textContent=C.render({series:'Batman',issue:'1',volume:'3',publisher:'DC Comics',date:'2016-06-15',title:'I Am Gotham'},s,'.cbz');
- $('#settingsPreview2').textContent=C.render({series:'Watchmen',issue:'',publisher:'DC Comics',date:'1987'},s,'.cbz');
+ const p1=C.renderPath({series:'Batman',issue:'1',volume:'3',publisher:'DC Comics',date:'2016-06-15',title:'I Am Gotham'},s,'.cbz');
+ const p2=C.renderPath({series:'Watchmen',issue:'',publisher:'',date:''},s,'.cbz');
+ const prefix=s.outputDir&&!p1.absolutePrefix?s.outputDir.replace(/[\\/]+$/,'')+'/':'';
+ $('#settingsPreview').textContent=prefix+p1.displayPath;
+ $('#settingsPreview2').textContent=prefix+p2.displayPath;
 }
 function openEdit(id) {
  const r=S.rows.find(x=>x.id===Number(id));if(!r)return;
@@ -463,6 +502,36 @@ async function handle(a,el) {
  if(a==='resetTemplate'){$('#sTemplate').value=C.DEFAULTS.template;updateSettings();return;}
  if(a==='toggleKey'){const k=$('#sKey');k.type=k.type==='password'?'text':'password';el.textContent=k.type==='password'?'Show':'Hide';return;}
  if(a==='help'){await H.call('openHelp');return;}
+ if(a==='openGcdDownload'){await H.call('openGcdDownload');return;}
+ if(a==='pickOutputFolder'){
+  const r=await H.call('pickOutputFolder');
+  if(r&&r.path&&modal==='settings'){$('#sOutputDir').value=r.path;updateSettings();}
+  return;
+ }
+ if(a==='clearOutputFolder'){if(modal==='settings'){$('#sOutputDir').value='';updateSettings();}return;}
+ if(a==='pickGcdFile'){
+  const v=await act('pickGcdFile');
+  if(v&&v.imported){const box=$('#gcdBox');if(box)box.innerHTML=gcdStatusHTML();toast('Local GCD database connected ('+v.gcdInfo.seriesCount.toLocaleString()+' series).');}
+  return;
+ }
+ if(a==='disconnectGcd'){
+  const v=await act('disconnectGcd');
+  if(v){const box=$('#gcdBox');if(box)box.innerHTML=gcdStatusHTML();toast('Local GCD database disconnected.');}
+  return;
+ }
+ if(a==='trashConflict'){
+  const id=+el.dataset.id;
+  const v=await act('trashConflict',{id});
+  if(v){toast('Moved '+v.trashed+' to Recycle Bin.');}
+  return;
+ }
+ if(a==='keepBothConflict'){
+  const ck=el.dataset.conflictKey;
+  const keepId=el.dataset.keepId?+el.dataset.keepId:undefined;
+  const v=await act('keepBothConflict',{conflictKey:ck,keepId});
+  if(v){toast('Added distinguishing suffix to '+v.updated+' file(s).');}
+  return;
+ }
  if(a==='testKey'){
   $('#keyResult').textContent='Testing…';
   try{await H.call('testKey',{key:$('#sKey').value});if(modal==='settings')$('#keyResult').textContent='Comic Vine API key works.';}
@@ -483,7 +552,8 @@ async function handle(a,el) {
 }
 document.addEventListener('click',async e=>{
  const el=e.target.closest('button');if(!el||el.disabled)return;
- if(el.dataset.filter){filter=el.dataset.filter;render();return;}
+ if(el.dataset.filter){filter=el.dataset.filter;if(filter==='conflict'&&S.rows.some(r=>r.status==='Conflict'))loadConflictDetails();render();return;}
+ if(el.dataset.preset){$('#sTemplate').value=el.dataset.preset;updateSettings();return;}
  if(el.dataset.token){const t=$('#sTemplate'),start=t.selectionStart,end=t.selectionEnd;t.setRangeText('{'+el.dataset.token+'}',start,end,'end');t.focus();updateSettings();return;}
  if(el.dataset.pub){
   if(modal==='edit'){$('#e_publisher').value=el.dataset.pub;draft.source='Manual';updateEdit();}
@@ -539,7 +609,7 @@ window.addEventListener('drop',async e=>{
 H.onProgress(p=>{progress=p;const el=$('#progressText');if(el)el.textContent=progressText();
  const banner=$('#lookupProgress');
  if(banner) {
-  banner.classList.toggle('hidden',p.type!=='lookup');
+  banner.classList.toggle('hidden',p.type!=='lookup'&&p.type!=='rename'&&p.type!=='gcd');
   $('#lookupProgressText').textContent=progressText();
   $('#lookupProgressNotice').textContent=p.notice||'';
   const bar=$('#lookupProgressBar');bar.max=p.total||1;bar.value=p.current||0;
@@ -585,3 +655,117 @@ document.addEventListener('click',async e=>{
 });
 H.call('installStatus').then(v=>{installInfo=v;refreshInstallUI();}).catch(()=>{});
 
+
+async function loadConflictDetails() {
+ if(conflictsLoading)return;
+ conflictsLoading=true;
+ try {
+  const res=await H.call('conflictDetails');
+  conflictGroups=res&&res.groups?res.groups:[];
+ }catch{conflictGroups=[];}
+ finally{conflictsLoading=false;if(filter==='conflict')render();}
+}
+function renderConflictsHTML(visibleConflictRows) {
+ const allChecked=visibleConflictRows.length>0&&visibleConflictRows.every(r=>selected.has(r.id));
+ const headerBar=`<div class="conflicts-toolbar"><label class="check"><input type="checkbox" id="selectAll" aria-label="Select all visible conflicts" ${allChecked?'checked':''} ${dis()}> Select all conflicts (${visibleConflictRows.length})</label><span class="muted">Compare Page 1 covers, file sizes, and page counts side by side. At least one copy is always kept.</span></div>`;
+ if(conflictGroups===null) {
+  if(!conflictsLoading)loadConflictDetails();
+  return '<div class="conflicts-view">'+headerBar+'<div class="noresults">Loading conflict thumbnails, file sizes, and page counts…</div></div>';
+ }
+ const visibleIds=new Set(visibleConflictRows.map(r=>r.id));
+ const groups=conflictGroups.filter(g=>g.items.some(i=>visibleIds.has(i.id)));
+ if(!groups.length)return '<div class="conflicts-view">'+headerBar+'<div class="noresults">No conflicts match this filter.</div></div>';
+ return '<div class="conflicts-view">'+headerBar+groups.map(g=>{
+  const canDelete=g.items.length>1;
+  return `<div class="conflict-group">
+   <div class="conflict-group-head">
+    <div class="conflict-group-title">
+     <b>${esc(g.proposed)}</b>
+     <span>${g.items.length} conflicting file${g.items.length===1?'':'s'} — ${esc(g.detail||'')}</span>
+    </div>
+    <div class="conflict-group-actions">
+     <span class="conflict-badge ${esc(g.classification)}">${esc(g.classificationLabel)}</span>
+     ${g.items.length>=2?`<button type="button" class="primary" data-a="keepBothConflict" data-conflict-key="${esc(g.conflictKey)}" data-keep-id="${g.suggestedKeepId||''}" ${dis()}>Keep Both (Add Suffix)</button>`:''}
+    </div>
+   </div>
+   <div class="conflict-cards">${g.items.map(item=>{
+    const isSuggested=item.id===g.suggestedKeepId&&g.items.length>=2;
+    return `<div class="conflict-card ${isSuggested?'suggested':''}">
+     <div class="conflict-thumb">${item.dataUrl?`<img src="${item.dataUrl}" alt="Cover of ${esc(item.name)}">`:'No preview'}</div>
+     <div class="conflict-card-body">
+      <div class="conflict-card-top">
+       <label class="check" style="align-items:flex-start;white-space:normal"><input type="checkbox" data-select="${item.id}" aria-label="Select ${esc(item.name)}" ${selected.has(item.id)?'checked':''} ${dis()}><span class="conflict-card-name" title="${esc(item.path)}">${esc(item.name)}</span></label>
+       ${isSuggested?'<span class="keep-pill">Suggested Keep</span>':''}
+      </div>
+      <div class="conflict-metrics">
+       <span>${esc(formatBytes(item.size))}</span>
+       <span>${item.pageCount?item.pageCount+' pages':'Pages unknown'}</span>
+       <span>${esc((item.format||'').toUpperCase().replace(/^\./,''))}</span>
+      </div>
+      ${item.tags&&item.tags.length?`<div class="conflict-tags">${item.tags.map(t=>`<span class="conflict-tag">${esc(t)}</span>`).join('')}</div>`:''}
+      <div class="conflict-card-actions">
+       <button type="button" data-a="edit" data-id="${item.id}" ${dis()}>Edit</button>
+       <button type="button" data-a="reveal" data-id="${item.id}" ${dis()}>Reveal</button>
+       <button type="button" class="warn" data-a="trashConflict" data-id="${item.id}" ${(!canDelete||busy)?'disabled':''} title="${canDelete?'Move this duplicate to the Windows Recycle Bin':'At least one copy must be kept'}">Delete to Recycle Bin</button>
+      </div>
+     </div>
+    </div>`;
+   }).join('')}${g.diskFile?`<div class="conflict-card"><div class="conflict-thumb">On Disk</div><div class="conflict-card-body"><div class="conflict-card-name">${esc(g.diskFile.name)}</div><div class="conflict-metrics"><span>${esc(formatBytes(g.diskFile.size))}</span><span>Existing file</span></div><div class="hint" style="margin:0">Already exists at destination path.</div></div></div>`:''}</div>
+  </div>`;
+ }).join('')+'</div>';
+}
+
+function hideCoverPopover() {
+ clearTimeout(hoverTimer);hoverTimer=null;hoverRowId=null;
+ const pop=$('#coverPopover');
+ if(pop){pop.classList.add('hidden');pop.innerHTML='';}
+}
+function positionPopover(pop,rect) {
+ const pw=230,ph=pop.offsetHeight||360,pad=12;
+ let left=rect.right+12;
+ if(left+pw+pad>window.innerWidth)left=Math.max(pad,rect.left-pw-12);
+ let top=rect.top-20;
+ if(top+ph+pad>window.innerHeight)top=Math.max(pad,window.innerHeight-ph-pad);
+ if(top<pad)top=pad;
+ pop.style.left=Math.round(left)+'px';
+ pop.style.top=Math.round(top)+'px';
+}
+async function showCoverForElement(el) {
+ const id=Number(el.dataset.coverId);
+ const row=S.rows.find(r=>r.id===id);
+ if(!row)return;
+ hoverRowId=id;
+ const cacheKey=id+'|'+row.path;
+ const pop=$('#coverPopover');
+ if(!pop)return;
+ const rect=el.getBoundingClientRect();
+ const renderPop=info=>{
+  if(hoverRowId!==id)return;
+  pop.innerHTML=(info.dataUrl?`<img src="${info.dataUrl}" alt="Page 1 cover">`:'<div class="cover-empty">No cover image found</div>')+
+   `<div class="cover-meta"><div class="cover-title">${esc(info.name||row.name)}</div><div class="cover-stats"><span>${esc(formatBytes(info.size))}</span><span>${info.pageCount?info.pageCount+' pages':'Pages unknown'}</span></div></div>`;
+  pop.classList.remove('hidden');
+  positionPopover(pop,rect);
+ };
+ if(coverClientCache.has(cacheKey)){renderPop(coverClientCache.get(cacheKey));return;}
+ try {
+  const info=await H.call('cover',{id});
+  if(coverClientCache.size>=200)coverClientCache.delete(coverClientCache.keys().next().value);
+  coverClientCache.set(cacheKey,info);
+  renderPop(info);
+ }catch{}
+}
+document.addEventListener('mouseover',e=>{
+ const el=e.target.closest&&e.target.closest('.original[data-cover-id]');
+ if(!el)return;
+ const id=Number(el.dataset.coverId);
+ if(hoverRowId===id)return;
+ clearTimeout(hoverTimer);
+ hoverTimer=setTimeout(()=>showCoverForElement(el),180);
+});
+document.addEventListener('mouseout',e=>{
+ const el=e.target.closest&&e.target.closest('.original[data-cover-id]');
+ if(!el)return;
+ if(e.relatedTarget&&el.contains(e.relatedTarget))return;
+ hideCoverPopover();
+});
+document.addEventListener('scroll',()=>hideCoverPopover(),true);

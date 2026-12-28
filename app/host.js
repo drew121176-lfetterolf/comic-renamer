@@ -1,9 +1,10 @@
 'use strict';
 const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const C=require('./renderer/core');
-const {extract}=require('./archive');
+const {extract,extractCover}=require('./archive');
 const {writeComicInfo}=require('./comicinfo-writer');
 const {createLookup,mergeOnline}=require('./lookup');
+const {verifyGcdDb,extractGcdZip,createLocalGcd}=require('./gcd-local');
 const SKIP=/^(\$RECYCLE\.BIN|System Volume Information|@eaDir|#recycle|#snapshot|\.Trash.*|\.recycle)$/i;
 const key=p=>{const r=path.resolve(p);return process.platform==='win32'?r.toLowerCase():r;};
 function exists(p){try{fs.lstatSync(p);return true;}catch(e){if(e.code==='ENOENT')return false;throw e;}}
@@ -19,7 +20,11 @@ function normalizeInput(p) {
 }
 function conflictOnDisk(from,to,listing) {
  const dir=path.dirname(to),name=path.basename(to).toLowerCase();
- const names=listing||fs.readdirSync(dir);
+ let names=listing;
+ if(names===undefined) {
+   try{names=fs.readdirSync(dir);}catch(e){if(e.code==='ENOENT')return false;throw e;}
+ }
+ if(!names)return false;
  const hit=names.find(n=>n.toLowerCase()===name);
  if(hit!==undefined) {
    const actual=path.join(dir,hit);
@@ -32,9 +37,10 @@ function conflictOnDisk(from,to,listing) {
 function safeMove(from,to) {
  if(from===to)return;
  if(!exists(from))throw new Error('The original file no longer exists.');
- if(path.dirname(from)!==path.dirname(to))throw new Error('Renaming must stay in the same folder.');
  const name=path.basename(to);
  if(!name||name==='.'||name==='..'||/[\\/<>:"|?*\x00-\x1f]/.test(name)||/[. ]$/.test(name))throw new Error('Invalid destination filename.');
+ const destDir=path.dirname(to);
+ if(!exists(destDir))fs.mkdirSync(destDir,{recursive:true});
  if(conflictOnDisk(from,to))throw new Error('A file with the destination name already exists. Nothing was overwritten.');
  const caseOnly=process.platform==='win32'&&from.toLowerCase()===to.toLowerCase();
  if(caseOnly) {
@@ -73,8 +79,26 @@ function safeMove(from,to) {
    e.code='RENAME_UNVERIFIED';throw e;
  }
 }
+function cleanupEmptyDirs(dirs,protectedDirs) {
+ const stop=new Set(protectedDirs.filter(Boolean).map(d=>key(d)));
+ const sorted=[...new Set(dirs.filter(Boolean).map(d=>path.resolve(d)))].sort((a,b)=>b.length-a.length);
+ for(let cur of sorted) {
+   while(cur) {
+     const k=key(cur);
+     if(stop.has(k))break;
+     const parent=path.dirname(cur);
+     if(parent===cur)break;
+     try {
+       const ents=fs.readdirSync(cur);
+       if(ents.length>0)break;
+       fs.rmdirSync(cur);
+     }catch{break;}
+     cur=parent;
+   }
+ }
+}
 function validSource(source) {
- return typeof source==='string'&&source.split(' + ').every(s=>['ComicVine','GCD','Wikipedia','OpenLibrary','Metron'].includes(s));
+ return typeof source==='string'&&source.split(' + ').every(s=>['ComicVine','GCD','Local GCD','Wikipedia','OpenLibrary','Metron'].includes(s));
 }
 function createHost(opts) {
  const dir=opts.dataDir;fs.mkdirSync(dir,{recursive:true});
@@ -82,6 +106,28 @@ function createHost(opts) {
  const save=(name,data)=>{const p=path.join(dir,name);fs.writeFileSync(p+'.tmp',JSON.stringify(data,null,2),{mode:0o600});fs.renameSync(p+'.tmp',p);};
  let settings=Object.assign({},C.DEFAULTS,load('settings.json',{}));
  let publisherMemory=Object.assign(Object.create(null),load('publisher-memory.json',{}));
+ const localGcd=createLocalGcd(settings.gcdDbPath||'');
+ const coverCache=new Map();
+ const COVER_CACHE_MAX=250;
+
+ function getCachedCover(filePath) {
+  const st=fs.statSync(filePath);
+  const ck=key(filePath)+'|'+st.mtimeMs+'|'+st.size;
+  if(coverCache.has(ck)) {
+   const v=coverCache.get(ck);
+   coverCache.delete(ck);coverCache.set(ck,v);
+   return Promise.resolve(v);
+  }
+  return extractCover(filePath,{
+   commands:opts.archiveOptions&&opts.archiveOptions.commands,
+   resize:opts.resizeCover
+  }).then(info=>{
+   if(coverCache.size>=COVER_CACHE_MAX)coverCache.delete(coverCache.keys().next().value);
+   coverCache.set(ck,info);
+   return info;
+  });
+ }
+
  function savedPublisher(series) {
   const k=C.seriesKey(series);
   const v=k&&Object.prototype.hasOwnProperty.call(publisherMemory,k)?publisherMemory[k]:null;
@@ -99,8 +145,8 @@ function createHost(opts) {
  }
  function folderPublisher(file) {
   const parent=path.dirname(file),grandparent=path.dirname(parent);
-  for(const dir of [parent,grandparent]) {
-   const pub=C.publisher(path.basename(dir));
+  for(const d of [parent,grandparent]) {
+   const pub=C.publisher(path.basename(d));
    if(pub)return pub;
   }
   return '';
@@ -108,7 +154,6 @@ function createHost(opts) {
  function localMetadata(file,embedded) {
   const parsed=C.parseFilename(path.basename(file));
   const meta=Object.assign({},parsed,embedded.meta);
-  // Keep a more precise filename date when embedded metadata only has the same year/month.
   if(embedded.meta.date&&parsed.date&&parsed.date.length>embedded.meta.date.length&&parsed.date.startsWith(embedded.meta.date))meta.date=parsed.date;
   const out={meta,source:embedded.source||'Filename'};
   const xmlPublisher=embedded.source==='ComicInfo.xml'&&!!embedded.meta.publisher;
@@ -167,44 +212,93 @@ function createHost(opts) {
    s.template=String(s.template||'').trim();
    if(!s.template)throw new Error('Enter a filename template.');
    const tokens=[...s.template.matchAll(/\{([^{}]*)\}/g)].map(m=>m[1]);
-   if(!tokens.length||tokens.some(t=>!['series','issue','volume','publisher','date','year','title'].includes(t)))throw new Error('Use at least one valid filename token.');
+   if(!tokens.length||tokens.some(t=>!C.VALID_TOKENS.includes(t)))throw new Error('Use at least one valid filename token.');
    if(/[{}]/.test(s.template.replace(/\{[^{}]*\}/g,'')))throw new Error('The filename template contains an unmatched brace.');
    s.padding=Number(s.padding);
    if(!Number.isInteger(s.padding)||s.padding<1||s.padding>6)throw new Error('Issue padding must be between 1 and 6 digits.');
    if(!['YYYY-MM-DD','YYYY'].includes(s.dateFormat))throw new Error('Invalid date format.');
    if(!['store_date','cover_date'].includes(s.dateSource))throw new Error('Invalid publication date preference.');
-   for(const f of ['recursive','online','allowIncomplete','saveLookupCache','writeComicInfo'])s[f]=!!s[f];
+   for(const f of ['recursive','online','allowIncomplete','saveLookupCache','writeComicInfo','removeEmptyFolders'])s[f]=!!s[f];
    s.metronUser=String(s.metronUser||'').trim();
    s.metronPassword=String(s.metronPassword||'');
    s.comicVineKey=String(s.comicVineKey||'').trim();
+   s.outputDir=String(s.outputDir||'').trim();
+   s.unknownPublisherFolder=String(s.unknownPublisherFolder||'_Unknown Publisher').trim()||'_Unknown Publisher';
+   s.unknownYearFolder=String(s.unknownYearFolder||'_Unknown Year').trim()||'_Unknown Year';
+   s.unknownDecadeFolder=String(s.unknownDecadeFolder||'_Unknown Decade').trim()||'_Unknown Decade';
+   s.gcdDbPath=String(s.gcdDbPath||'').trim();
    return s;
+ }
+ function computeTarget(r) {
+   const ext=path.extname(r.path);
+   const rendered=C.renderPath(r.meta,settings,ext);
+   let target,proposed,proposedFolder='';
+   if(rendered.absolutePrefix) {
+     target=path.resolve(rendered.displayPath);
+     proposed=rendered.displayPath;
+     proposedFolder=path.dirname(target);
+   } else if(rendered.hasFolders||settings.outputDir) {
+     const baseDir=settings.outputDir?normalizeInput(settings.outputDir):(root||path.dirname(r.path));
+     target=path.join(baseDir,...rendered.folders,rendered.filename);
+     if(key(path.dirname(target))===key(path.dirname(r.path))) {
+       proposed=rendered.filename;
+       proposedFolder='';
+     } else {
+       const relDir=rendered.folders.length?rendered.folders.join('/'):path.basename(baseDir);
+       proposedFolder=relDir;
+       proposed=(rendered.folders.length?rendered.folders.join('/')+'/':(settings.outputDir?path.basename(baseDir)+'/':''))+rendered.filename;
+     }
+   } else {
+     target=path.join(path.dirname(r.path),rendered.filename);
+     proposed=rendered.filename;
+   }
+   return {target,proposed,proposedFolder,proposedName:rendered.filename};
  }
  function view() {
    const listings=new Map(),counts=new Map();
    const result=rows.map(r=>{
-     const name=path.basename(r.path),ext=path.extname(r.path);
-     const proposed=C.render(r.meta,settings,ext);
-     const target=path.join(path.dirname(r.path),proposed);
-     const k=path.dirname(target).toLowerCase()+'\0'+proposed.toLowerCase();
+     const name=path.basename(r.path);
+     const t=computeTarget(r);
+     const k=key(t.target);
      counts.set(k,(counts.get(k)||0)+1);
-     return Object.assign({},r,{meta:Object.assign({},r.meta),name,proposed,target,k});
+     return Object.assign({},r,{
+       meta:Object.assign({},r.meta),
+       name,
+       proposed:t.proposed,
+       proposedFolder:t.proposedFolder,
+       proposedName:t.proposedName,
+       target:t.target,
+       conflictKey:k
+     });
    });
    for(const r of result) {
-     const d=path.dirname(r.path);
-     if(!listings.has(d)){try{listings.set(d,fs.readdirSync(d));}catch{listings.set(d,null);}}
+     const d=path.dirname(r.target);
+     if(!listings.has(d)){
+       try{listings.set(d,fs.readdirSync(d));}
+       catch(e){listings.set(d,e.code==='ENOENT'?[]:null);}
+     }
      const list=listings.get(d);
      r.detail='';
-     if(!list){r.status='Conflict';r.detail='The folder is unavailable.';}
-     else if(counts.get(r.k)>1||conflictOnDisk(r.path,r.target,list)){r.status='Conflict';r.detail=counts.get(r.k)>1?'Multiple files would get the same name.':'A file with this name already exists.';}
-     else if(r.name===r.proposed)r.status='Unchanged';
+     const sameLocation=key(r.path)===key(r.target)&&path.basename(r.path)===path.basename(r.target);
+     if(list===null){r.status='Conflict';r.detail='The folder is unavailable.';}
+     else if(counts.get(r.conflictKey)>1||conflictOnDisk(r.path,r.target,list)){r.status='Conflict';r.detail=counts.get(r.conflictKey)>1?'Multiple files would get the same name.':'A file with this name already exists.';}
+     else if(sameLocation)r.status='Unchanged';
      else if(!r.meta.publisher||!r.meta.date)r.status=!r.meta.publisher&&!r.meta.date?'Missing Publisher & Date':!r.meta.publisher?'Missing Publisher':'Missing Date';
      else r.status='Ready';
      r.canRename=r.status==='Ready'||(r.status.startsWith('Missing')&&settings.allowIncomplete);
      if(!r.meta.series){r.canRename=false;r.detail='Enter a series name.';}
      if(r.error)r.detail=r.error;
-     delete r.k;
    }
-   return {rows:result,settings:Object.assign({},settings),lookupCache:cacheInfo(),publisherMemoryCount:Object.keys(publisherMemory).length,root,canUndo:history.some(b=>b.items.length),undoCount:history.length};
+   return {
+     rows:result,
+     settings:Object.assign({},settings),
+     lookupCache:cacheInfo(),
+     gcdStatus:localGcd.status(),
+     publisherMemoryCount:Object.keys(publisherMemory).length,
+     root,
+     canUndo:history.some(b=>b.items.length),
+     undoCount:history.length
+   };
  }
  function remember(r) {
    if(r.source==='Manual'||r.manual)remembered[key(r.path)]={meta:r.meta,source:r.source};
@@ -244,17 +338,20 @@ function createHost(opts) {
      if(cancel)break;
      const p=files[i];if(existing.has(key(p)))continue;
      progress({type:'scan',current:i+1,total:files.length,name:path.basename(p)});
-     const embedded=await extract(p,opts.archiveOptions||{});
-     const local=localMetadata(p,embedded);
-     const r={id:nextId++,path:p,meta:local.meta,source:local.source,warning:embedded.warning||'',selected:true,xmlPublisher:local.xmlPublisher};
-     if(local.publisherSource)r.publisherSource=local.publisherSource;
-     if(remembered[key(p)]){r.meta=Object.assign({},remembered[key(p)].meta);r.source=remembered[key(p)].source;r.manual=true;}
-     rows.push(r);
+     const e=await extract(p,opts.archiveOptions||{});
+     const mem=remembered[key(p)];
+     const local=localMetadata(p,e);
+     const meta=mem?Object.assign({},local.meta,mem.meta):local.meta;
+     const source=mem?(mem.source||'Manual'):local.source;
+     const row={id:nextId++,path:p,meta,source,warning:e.warning||'',manual:!!mem,xmlPublisher:local.xmlPublisher,error:''};
+     if(!mem&&local.publisherSource)row.publisherSource=local.publisherSource;
+     rows.push(row);
    }
-   if(settings.online&&!cancel)await doLookup(rows.filter(r=>files.includes(r.path)&&!r.manual).map(r=>r.id),true);
-   const v=view();v.warnings=warnings;return v;
+   let lookupInfo={matched:0,lookupErrors:[]};
+   if(settings.online&&!cancel)lookupInfo=await doLookup(rows.filter(r=>!r.manual&&(!r.meta.publisher||!r.meta.date)).map(r=>r.id),true);
+   return Object.assign(view(),{warnings,cancelled:cancel,matched:lookupInfo.matched,lookupErrors:lookupInfo.lookupErrors});
  }
- function getRow(id){const r=rows.find(x=>x.id===Number(id));if(!r)throw new Error('File is no longer in the preview.');return r;}
+ function getRow(id){const r=rows.find(x=>x.id===Number(id));if(!r)throw new Error('This comic is no longer in the list.');return r;}
  function seriesGroup(meta) {
    const series=String(meta.series||'');
    const annual=/^annual(?:\s|$)/i.test(meta.issue||'')&&!/annual$/i.test(series);
@@ -280,21 +377,44 @@ function createHost(opts) {
      if(!groups.has(k))groups.set(k,[]);
      groups.get(k).push(r);
    }
+   const hasLocalGcd=localGcd.status().connected;
    beginLookup();
    try {
     outer: for(const [k,group] of groups) {
      if(cancel)break;
-     const inputs=group.map(r=>{
+     const remaining=[];
+     // Step 1: Query Local GCD SQLite first (instant, zero rate limits).
+     for(const r of group) {
+       if(cancel)break outer;
        const saved=savedPublisher(r.meta.series);
        const input=Object.assign({},r.meta,{seriesMaxIssue:ranges.get(k)||0});
        if(saved&&!r.xmlPublisher)input.rememberedPublisher=saved.publisher;
-       return input;
-     });
-     progress({type:'lookup',current:current+1,total:targets.length,name:group[0].meta.series||path.basename(group[0].path)});
+       if(hasLocalGcd) {
+         const localHits=localGcd.queryIssue(input,settings);
+         const localBest=localHits.find(c=>c.score>=90);
+         if(localBest) {
+           const merged=mergeOnline(r.meta,r.source,localBest);
+           if(saved&&!r.xmlPublisher)merged.publisher=saved.publisher;
+           else if(r.source==='ComicBookInfo'&&r.meta.publisher)merged.publisher=r.meta.publisher;
+           r.meta=merged;r.source='Local GCD';r.manual=false;delete remembered[key(r.path)];
+           if(saved&&!r.xmlPublisher)r.publisherSource='Saved Publisher';
+           const complete=!!r.meta.publisher&&!!r.meta.date&&r.meta.date.length>=4;
+           if(complete) {
+             current++;matched++;
+             progress({type:'lookup',current,total:targets.length,name:r.meta.series||path.basename(r.path),notice:'Matched from Local GCD'});
+             continue;
+           }
+         }
+       }
+       remaining.push({r,input,saved});
+     }
+     if(!remaining.length)continue;
+     const inputs=remaining.map(x=>x.input);
+     progress({type:'lookup',current:current+1,total:targets.length,name:remaining[0].r.meta.series||path.basename(remaining[0].r.path)});
      const prepared=settings.comicVineKey?await lookup.prepareSeries(inputs,settings):null;
-     for(let i=0;i<group.length;i++) {
+     for(let i=0;i<remaining.length;i++) {
        if(cancel)break outer;
-       const r=group[i],input=inputs[i],saved=savedPublisher(r.meta.series);
+       const {r,input,saved}=remaining[i];
        current++;
        progress({type:'lookup',current,total:targets.length,name:r.meta.series||path.basename(r.path)});
        const pre=prepared?{results:prepared.results.get(i)||[],error:prepared.errors.get(i)||''}:undefined;
@@ -312,7 +432,6 @@ function createHost(opts) {
          matched++;
        }
        if(current%50===0)lookup.flush();
-       // Avoid repeatedly waiting for network timeouts when offline.
        if(!res.results.length&&res.errors.length&&res.errors.every(e=>/Could not reach/.test(e)))break outer;
      }
     }
@@ -327,6 +446,7 @@ function createHost(opts) {
  function cleanMeta(input) {
    const out={};
    for(const f of C.FIELDS)out[f]=String(input[f]==null?'':input[f]).trim();
+   if(input.suffix!==undefined)out.suffix=String(input.suffix||'').trim();
    if(!out.series)throw new Error('Series is required.');
    if(!C.validInputDate(out.date))throw new Error('Enter a valid date: YYYY-MM-DD, YYYY-MM, or YYYY.');
    out.publisher=C.normalizePublisher(out.publisher);
@@ -337,16 +457,192 @@ function createHost(opts) {
    if(remembered[key(from)]){remembered[key(to)]=remembered[key(from)];delete remembered[key(from)];}
  }
  function identity(p){const st=fs.statSync(p);return {size:st.size,ino:st.ino,mtimeMs:st.mtimeMs};}
+
+ function classifyConflictGroup(items) {
+   if(items.length<2)return {classification:'disk',label:'Existing File on Disk',suggestedKeepId:items[0]?items[0].id:null};
+   const VARIANT_TAG=/^(?:c2c|\d+\s*covers|multiple\s*covers|variant|variant\s*cover|director's\s*cut|digital|upscaled|hybrid|hd)$/i;
+   const pageCounts=items.map(x=>x.pageCount).filter(n=>n>0);
+   const hasDifferentPages=pageCounts.length>=2&&new Set(pageCounts).size>1;
+   const tagSets=items.map(x=>x.tags.filter(t=>VARIANT_TAG.test(t)).sort().join('|'));
+   const hasDistinguishingTags=new Set(tagSets).size>1&&tagSets.some(Boolean);
+   const isVariant=hasDifferentPages||hasDistinguishingTags;
+   const scoreKeep=x=>{
+     let sc=0;
+     sc+=(x.pageCount||0)*1000;
+     if(x.tags.some(t=>/c2c|covers|director/i.test(t)))sc+=500;
+     sc+=Math.min(400,Math.round((x.size||0)/(1024*1024)));
+     if(x.format==='.cbz')sc+=20;
+     return sc;
+   };
+   const best=items.slice().sort((a,b)=>scoreKeep(b)-scoreKeep(a)||b.size-a.size||a.id-b.id)[0];
+   return {
+     classification:isVariant?'variant':'duplicate',
+     label:isVariant?'Possible Variant / Extra Content':'Exact / Likely Duplicate',
+     suggestedKeepId:best?best.id:items[0].id
+   };
+ }
+
+ async function buildConflictGroups() {
+   const st=view();
+   const map=new Map();
+   for(const r of st.rows) {
+     if(r.status!=='Conflict')continue;
+     if(!map.has(r.conflictKey))map.set(r.conflictKey,{conflictKey:r.conflictKey,target:r.target,proposed:r.proposed,detail:r.detail,rows:[]});
+     map.get(r.conflictKey).rows.push(r);
+   }
+   const groups=[];
+   for(const g of map.values()) {
+     const items=[];
+     for(const r of g.rows) {
+       let cov={dataUrl:'',pageCount:0,size:0,coverName:''};
+       try{cov=await getCachedCover(r.path);}catch{try{cov.size=fs.statSync(r.path).size;}catch{}}
+       items.push({
+         id:r.id,
+         name:r.name,
+         path:r.path,
+         proposed:r.proposed,
+         format:path.extname(r.path).toLowerCase(),
+         size:cov.size||0,
+         pageCount:cov.pageCount||0,
+         dataUrl:cov.dataUrl||'',
+         tags:C.detectVariantTags(r.name),
+         meta:r.meta,
+         source:r.source
+       });
+     }
+     const cls=classifyConflictGroup(items);
+     let diskFile=null;
+     if(items.length===1&&exists(g.target)&&key(g.target)!==key(items[0].path)) {
+       try{const dst=fs.statSync(g.target);diskFile={path:g.target,name:path.basename(g.target),size:dst.size};}catch{}
+     }
+     groups.push({
+       conflictKey:g.conflictKey,
+       proposed:g.proposed,
+       target:g.target,
+       detail:g.detail,
+       classification:cls.classification,
+       classificationLabel:cls.label,
+       suggestedKeepId:cls.suggestedKeepId,
+       diskFile,
+       items
+     });
+   }
+   return groups;
+ }
+
  const M={
    state(){return view();},
    filePath(a){const r=getRow(a.id);if(!exists(r.path))throw new Error('This comic file no longer exists.');return r.path;},
    async pickFolder(){const p=await opts.pickFolder();return p?scan({root:p}):view();},
+   async pickOutputFolder(){const p=opts.pickOutputFolder?await opts.pickOutputFolder():await opts.pickFolder();return {path:p||''};},
    async pickFiles(){const p=opts.pickFiles?await opts.pickFiles():[];return p&&p.length?scan({paths:p,append:rows.length>0}):view();},
+   async pickGcdFile(){
+     if(!opts.pickGcdFile)throw new Error('File picker unavailable.');
+     const p=await opts.pickGcdFile();
+     if(!p)return Object.assign(view(),{imported:false});
+     return M.importGcd({filePath:p});
+   },
+   async importGcd(a) {
+     const filePath=normalizeInput(a.filePath);
+     if(!exists(filePath))throw new Error('Selected database file does not exist.');
+     let info;
+     if(/\.zip$/i.test(filePath)) {
+       const destDir=path.join(dir,'gcd');
+       progress({type:'gcd',current:0,total:100,name:path.basename(filePath)});
+       info=await extractGcdZip(filePath,destDir,p=>{
+         const pct=p.total?Math.min(100,Math.round((p.written/p.total)*100)):0;
+         progress({type:'gcd',current:pct,total:100,name:p.name});
+       });
+     } else {
+       info=verifyGcdDb(filePath);
+     }
+     settings=Object.assign({},settings,{gcdDbPath:info.dbPath});
+     save('settings.json',settings);
+     localGcd.setPath(info.dbPath);
+     return Object.assign(view(),{imported:true,gcdInfo:info});
+   },
+   disconnectGcd() {
+     settings=Object.assign({},settings,{gcdDbPath:''});
+     save('settings.json',settings);
+     localGcd.setPath('');
+     return view();
+   },
+   gcdStatus(){return localGcd.status();},
+   async cover(a) {
+     const r=getRow(a.id);
+     if(!exists(r.path))throw new Error('This comic file no longer exists.');
+     const info=await getCachedCover(r.path);
+     return {
+       id:r.id,
+       name:path.basename(r.path),
+       dataUrl:info.dataUrl||'',
+       mimeType:info.mimeType||'',
+       pageCount:info.pageCount||0,
+       size:info.size||0,
+       coverName:info.coverName||'',
+       format:path.extname(r.path).toLowerCase(),
+       tags:C.detectVariantTags(path.basename(r.path))
+     };
+   },
+   async conflictDetails() {
+     return {groups:await buildConflictGroups()};
+   },
+   async trashConflict(a) {
+     const r=getRow(a.id);
+     const st=view();
+     const rowView=st.rows.find(x=>x.id===r.id);
+     if(!rowView||rowView.status!=='Conflict')throw new Error('This comic is not in a conflict group.');
+     const groupRows=st.rows.filter(x=>x.status==='Conflict'&&x.conflictKey===rowView.conflictKey);
+     if(groupRows.length<=1)throw new Error('At least one copy must be kept in every conflict group.');
+     if(typeof opts.trashItem!=='function')throw new Error('Recycle Bin action is unavailable.');
+     await opts.trashItem(r.path);
+     rows=rows.filter(x=>x.id!==r.id);
+     delete remembered[key(r.path)];
+     persistMemory();
+     return Object.assign(view(),{trashed:path.basename(r.path)});
+   },
+   keepBothConflict(a) {
+     const st=view();
+     let groupRows=[];
+     if(a.conflictKey) {
+       groupRows=st.rows.filter(x=>x.status==='Conflict'&&x.conflictKey===a.conflictKey);
+     } else if(a.id!==undefined) {
+       const rv=st.rows.find(x=>x.id===Number(a.id));
+       if(rv)groupRows=st.rows.filter(x=>x.status==='Conflict'&&x.conflictKey===rv.conflictKey);
+     }
+     if(groupRows.length<2)throw new Error('Need at least two conflicting files to keep both.');
+     const items=groupRows.map(r=>{
+       let sz=0;try{sz=fs.statSync(r.path).size;}catch{}
+       return {id:r.id,size:sz,pageCount:0,format:path.extname(r.path).toLowerCase(),tags:C.detectVariantTags(r.name)};
+     });
+     const keepId=a.keepId?Number(a.keepId):classifyConflictGroup(items).suggestedKeepId;
+     const usedSuffixes=new Set();
+     let copyNum=2;
+     const pickSuffix=tags=>{
+       const preferred=tags.find(t=>/^(?:c2c|\d+\s*covers|multiple\s*covers|variant(?:\s*cover)?|director's\s*cut|digital|upscaled|hybrid)$/i.test(t));
+       if(preferred&&!usedSuffixes.has(preferred.toLowerCase())){usedSuffixes.add(preferred.toLowerCase());return preferred;}
+       while(usedSuffixes.has('copy '+copyNum))copyNum++;
+       const label='Copy '+copyNum++;
+       usedSuffixes.add(label.toLowerCase());
+       return label;
+     };
+     let updated=0;
+     for(const gr of groupRows) {
+       if(gr.id===keepId)continue;
+       const live=getRow(gr.id);
+       const tags=C.detectVariantTags(gr.name);
+       live.meta.suffix=pickSuffix(tags);
+       live.source='Manual';live.manual=true;live.error='';
+       remember(live);
+       updated++;
+     }
+     persistMemory();
+     return Object.assign(view(),{updated});
+   },
    scan,
    clear(){rows=[];root='';lastPaths=[];return view();},
    removeRenamed() {
      const ids=new Set(view().rows.filter(r=>r.status==='Unchanged'||r.renamedInSession).map(r=>r.id));
-     // Only remove preview entries. Files and undo history remain untouched.
      rows=rows.filter(r=>!ids.has(r.id));
      return Object.assign(view(),{removed:ids.size});
    },
@@ -354,6 +650,7 @@ function createHost(opts) {
      const s=validateSettings(a);save('settings.json',s);
      const changed=s.metronUser!==settings.metronUser||s.metronPassword!==settings.metronPassword;
      settings=s;lookup.setPersistence(s.saveLookupCache);
+     localGcd.setPath(s.gcdDbPath||'');
      if(changed)lookup.resetMetron();
      return view();
    },
@@ -366,8 +663,12 @@ function createHost(opts) {
      const saved=savedPublisher(query||meta.series);
      if(saved&&!r.xmlPublisher)meta.rememberedPublisher=saved.publisher;
      if(!query||C.seriesKey(query)===seriesGroup(r.meta)||C.seriesKey(query)===C.seriesKey(r.meta.series))meta.seriesMaxIssue=issueRanges().get(seriesGroup(r.meta))||0;
+     const localResults=localGcd.status().connected?localGcd.queryIssue(meta,settings,query):[];
      cancel=false;beginLookup();
-     try{return await lookup.search(meta,settings,query);}finally{lookup.end();}
+     try{
+       const online=await lookup.search(meta,settings,query);
+       return {results:localResults.concat(online.results||[]),errors:online.errors||[]};
+     }finally{lookup.end();}
    },
    lookup(a){return doLookup(a.ids||rows.map(r=>r.id));},
    edit(a) {
@@ -434,7 +735,7 @@ function createHost(opts) {
        cancel=false;beginLookup();
        try{fetched=await lookup.volumeDates(a.volumeId,items,settings,a.context||{});}finally{lookup.end();}
      }
-     const allowed=['ComicVine','GCD','Wikipedia','OpenLibrary','Metron','Manual'];
+     const allowed=['ComicVine','GCD','Local GCD','Wikipedia','OpenLibrary','Metron','Manual'];
      const entries=[];
      for(const r of items) {
        const originalSeries=r.meta.series;
@@ -459,7 +760,6 @@ function createHost(opts) {
      return Object.assign(view(),{updated:items.length,datesUpdated:Object.keys(fetched.dates).length,datesMissing:fetched.missing.length});
    },
    reset(a) {
-     // Resetting removes the saved override; the next rescan reloads the file.
      const r=getRow(a.id);delete remembered[key(r.path)];persistMemory();
      return extract(r.path,opts.archiveOptions||{}).then(e=>{
        const local=localMetadata(r.path,e);
@@ -481,45 +781,88 @@ function createHost(opts) {
      }
      return view();
    },
-   rename(a) {
-     const ids=new Set((a.ids||[]).map(Number)),batch={time:new Date().toISOString(),items:[]},errors=[],metadataWarnings=[];
-     let metadataWritten=0;
+   async rename(a) {
+     const ids=new Set((a.ids||[]).map(Number));
+     const batch={time:new Date().toISOString(),items:[]};
+     const errors=[],metadataWarnings=[],sourceDirs=new Set();
+     let metadataWritten=0,done=0;
+     // Validate ONCE upfront instead of calling view() inside the loop (fixes O(N^2) bottleneck).
      const initial=view();
-     for(const r of initial.rows) {
-       if(!ids.has(r.id))continue;
+     const targets=initial.rows.filter(r=>ids.has(r.id));
+     const reserved=new Set();
+     const tasks=[];
+     for(const r of targets) {
        const live=getRow(r.id);
        try {
-         const current=view().rows.find(x=>x.id===r.id);
-         if(!current.canRename)throw new Error(current.detail||current.status);
-         if(a.expected&&a.expected[r.id]!==undefined&&a.expected[r.id]!==current.proposed)throw new Error('The preview changed. Review the proposed filename and try again.');
-         const item={from:r.path,to:current.target,identity:identity(r.path),pending:true};
-         if(!history.includes(batch))history.push(batch);
-         batch.items.push(item);
-         save('undo.json',history);
-         try{
-           safeMove(item.from,item.to);
-           if(!exists(item.to)){const e=new Error('The renamed file could not be verified.');e.code='RENAME_UNVERIFIED';throw e;}
-         }catch(e){
-           if(e.code!=='RENAME_UNVERIFIED'){batch.items.pop();if(!batch.items.length)history.splice(history.indexOf(batch),1);save('undo.json',history);}
-           throw e;
+         if(!r.canRename)throw new Error(r.detail||r.status);
+         if(a.expected&&a.expected[r.id]!==undefined&&a.expected[r.id]!==r.proposed)throw new Error('The preview changed. Review the proposed filename and try again.');
+         const tk=key(r.target);
+         if(reserved.has(tk))throw new Error('Multiple files would get the same name.');
+         reserved.add(tk);
+         tasks.push({r,live,from:r.path,to:r.target});
+       }catch(e) {
+         live.error=e.message;errors.push({name:path.basename(live.path),error:e.message});
+       }
+     }
+     // Pre-create unique destination directories once before parallel moves.
+     const destDirs=new Set(tasks.map(t=>path.dirname(t.to)));
+     for(const d of destDirs){if(!exists(d))fs.mkdirSync(d,{recursive:true});}
+
+     const total=tasks.length;
+     const CONCURRENCY=Math.min(8,Math.max(1,total));
+     let cursor=0;
+     const worker=async()=>{
+       while(cursor<tasks.length) {
+         const idx=cursor++;
+         const {r,live,from,to}=tasks[idx];
+         let item=null;
+         try {
+           item={from,to,identity:identity(from),pending:true};
+           safeMove(from,to);
+           if(!exists(to)){const e=new Error('The renamed file could not be verified.');e.code='RENAME_UNVERIFIED';throw e;}
+           item.pending=false;
+           batch.items.push(item);
+           live.path=to;live.error='';live.renamedInSession=true;
+           transferMemory(from,to);
+           if(key(path.dirname(from))!==key(path.dirname(to)))sourceDirs.add(path.dirname(from));
+           if(settings.writeComicInfo&&/\.cbz$/i.test(to)) {
+             try {
+               const written=writeComicInfo(to,live.meta);
+               if(written.written){item.identity=identity(to);metadataWritten++;}
+             }catch(e){metadataWarnings.push(path.basename(to)+': '+e.message);}
+           }
+         }catch(e) {
+           if(item&&e.code==='RENAME_UNVERIFIED')batch.items.push(item);
+           live.error=e.message;errors.push({name:path.basename(live.path),error:e.message});
          }
-         item.pending=false;
-         live.path=item.to;live.error='';live.renamedInSession=true;transferMemory(item.from,item.to);
-         if(settings.writeComicInfo&&/\.cbz$/i.test(item.to)) {
-           try {
-             const written=writeComicInfo(item.to,live.meta);
-             if(written.written){item.identity=identity(item.to);metadataWritten++;}
-           }catch(e){metadataWarnings.push(path.basename(item.to)+': '+e.message);}
+         done++;
+         if(done===total||done%4===0||total<=20) {
+           progress({type:'rename',current:done,total,name:path.basename(to)});
          }
-         save('undo.json',history);persistMemory();
-       }catch(e){live.error=e.message;errors.push({name:path.basename(live.path),error:e.message});}
+         // Periodic checkpoint every 100 files for crash safety on huge batches.
+         if(done%100===0&&batch.items.length) {
+           if(!history.includes(batch))history.push(batch);
+           save('undo.json',history);persistMemory();
+         }
+         // Yield briefly so IPC progress events flush to renderer.
+         if(done%8===0)await new Promise(res=>setImmediate(res));
+       }
+     };
+     await Promise.all(Array.from({length:CONCURRENCY},()=>worker()));
+     if(batch.items.length) {
+       if(!history.includes(batch))history.push(batch);
+       save('undo.json',history);
+       persistMemory();
+     }
+     if(settings.removeEmptyFolders&&sourceDirs.size) {
+       cleanupEmptyDirs([...sourceDirs],[root,settings.outputDir?normalizeInput(settings.outputDir):'']);
      }
      return Object.assign(view(),{renamed:batch.items.length,errors,metadataWritten,metadataWarnings});
    },
    undo() {
      const batch=history[history.length-1];
      if(!batch)throw new Error('There is no rename batch to undo.');
-     let restored=0;const errors=[],remaining=[];
+     let restored=0;const errors=[],remaining=[],emptiedDirs=new Set();
      for(const item of batch.items.slice().reverse()) {
        try {
          if(item.pending&&exists(item.from)&&!exists(item.to))continue;
@@ -527,6 +870,7 @@ function createHost(opts) {
          const st=identity(item.to);
          if(st.size!==item.identity.size||(item.identity.ino&&st.ino&&st.ino!==item.identity.ino))throw new Error('The renamed file has changed since this batch.');
          safeMove(item.to,item.from);
+         if(key(path.dirname(item.to))!==key(path.dirname(item.from)))emptiedDirs.add(path.dirname(item.to));
          transferMemory(item.to,item.from);
          const r=rows.find(x=>key(x.path)===key(item.to));if(r){r.path=item.from;r.error='';r.renamedInSession=false;}
          restored++;
@@ -534,18 +878,24 @@ function createHost(opts) {
      }
      if(remaining.length)batch.items=remaining;else history.pop();
      save('undo.json',history);persistMemory();
+     if(emptiedDirs.size) {
+       cleanupEmptyDirs([...emptiedDirs],[root,settings.outputDir?normalizeInput(settings.outputDir):'']);
+     }
      return Object.assign(view(),{restored,errors});
    }
  };
+ const READ_ONLY=new Set(['cover','cacheInfo','gcdStatus','filePath']);
  return {
    async call(method,args={}) {
      if(method==='cancel'){cancel=true;return true;}
      if(!Object.prototype.hasOwnProperty.call(M,method))throw new Error('Unknown operation.');
+     if(READ_ONLY.has(method))return await M[method](args);
      if(busy)throw new Error('Another operation is in progress.');
      busy=true;
      try{return await M[method](args);}finally{busy=false;}
    },
-   isBusy(){return busy;}
+   isBusy(){return busy;},
+   close(){localGcd.close();}
  };
 }
-module.exports={createHost,safeMove,normalizeInput};
+module.exports={createHost,safeMove,normalizeInput,cleanupEmptyDirs};

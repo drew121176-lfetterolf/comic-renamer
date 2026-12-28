@@ -3,7 +3,27 @@ const fs=require('fs'),path=require('path'),zlib=require('zlib');
 const {execFile}=require('child_process');
 const C=require('./renderer/core');
 const MAX=4*1024*1024;
+const MAX_COVER=16*1024*1024;
 const isInfo=n=>/(^|[\\/])comicinfo\.xml$/i.test(n)&&!/(^|[\\/])__MACOSX[\\/]/i.test(n);
+const IMAGE_EXT=/\.(jpe?g|png|webp|gif|bmp)$/i;
+const isImage=n=>!!n&&!n.endsWith('/')&&!n.endsWith('\\')&&IMAGE_EXT.test(n)&&!/(^|[\\/])__MACOSX[\\/]/i.test(n)&&!/(^|[\\/])\._/i.test(n);
+const natSort=(a,b)=>a.localeCompare(b,undefined,{numeric:true,sensitivity:'base'});
+
+function mimeForImage(name,buf) {
+ if(buf&&buf.length>=4) {
+  if(buf[0]===0xff&&buf[1]===0xd8&&buf[2]===0xff)return 'image/jpeg';
+  if(buf[0]===0x89&&buf[1]===0x50&&buf[2]===0x4e&&buf[3]===0x47)return 'image/png';
+  if(buf[0]===0x47&&buf[1]===0x49&&buf[2]===0x46)return 'image/gif';
+  if(buf[0]===0x42&&buf[1]===0x4d)return 'image/bmp';
+  if(buf.length>=12&&buf.subarray(0,4).toString('ascii')==='RIFF'&&buf.subarray(8,12).toString('ascii')==='WEBP')return 'image/webp';
+ }
+ const ext=path.extname(String(name||'')).toLowerCase();
+ if(ext==='.png')return 'image/png';
+ if(ext==='.webp')return 'image/webp';
+ if(ext==='.gif')return 'image/gif';
+ if(ext==='.bmp')return 'image/bmp';
+ return 'image/jpeg';
+}
 function decodeXml(b) {
  if(b[0]===0xff&&b[1]===0xfe)return b.subarray(2).toString('utf16le');
  if(b[0]===0xfe&&b[1]===0xff){const c=Buffer.from(b.subarray(2));c.swap16();return c.toString('utf16le');}
@@ -35,7 +55,7 @@ function parseComicBookInfo(comment) {
   return out;
  }catch(e){return {};}
 }
-function readZip(file) {
+function withZip(file,fn) {
  const fd=fs.openSync(file,'r');
  try {
   const size=fs.fstatSync(fd).size;
@@ -49,6 +69,8 @@ function readZip(file) {
   let e=-1;
   for(let i=tail.length-22;i>=0;i--)if(tail.readUInt32LE(i)===0x06054b50&&i+22+tail.readUInt16LE(i+20)<=tail.length){e=i;break;}
   if(e<0)throw new Error('ZIP directory not found');
+  const commentLen=tail.readUInt16LE(e+20);
+  const comment=commentLen?tail.subarray(e+22,e+22+commentLen).toString('utf8'):'';
   let count=tail.readUInt16LE(e+10),cdSize=tail.readUInt32LE(e+12),cdOff=tail.readUInt32LE(e+16);
   if(count===0xffff||cdSize===0xffffffff||cdOff===0xffffffff) {
    const end=size-tailLen+e;
@@ -80,112 +102,137 @@ function readZip(file) {
    }
    entries.push({name,flags,method,cs,us,off});p+=46+nl+xl+cl;
   }
-  function get(name) {
+  function get(name,maxBytes=MAX) {
    const en=entries.find(x=>x.name===name);if(!en)return null;
-   if(en.flags&1)throw new Error('Encrypted archive');
-   if(en.us>MAX||en.cs>MAX)throw new Error('Metadata entry too large');
+   if(en.flags&1)throw new Error('Encrypted archive entry');
+   if(en.us>maxBytes||en.cs>maxBytes*2)throw new Error('Archive entry too large');
    const h=read(en.off,30);
-   if(h.readUInt32LE(0)!==0x04034b50)throw new Error('Invalid ZIP local header');
-   const data=read(en.off+30+h.readUInt16LE(26)+h.readUInt16LE(28),en.cs);
-   let out;
-   if(en.method===0)out=data;
-   else if(en.method===8)out=zlib.inflateRawSync(data,{maxOutputLength:MAX});
-   else throw new Error('Unsupported ZIP compression');
-   if(out.length!==en.us)throw new Error('Invalid metadata size');
-   if(typeof zlib.crc32==='function') {
-    const idx=entries.indexOf(en);let q=0;
-    for(let i=0;i<idx;i++)q+=46+cd.readUInt16LE(q+28)+cd.readUInt16LE(q+30)+cd.readUInt16LE(q+32);
-    if((zlib.crc32(out)>>>0)!==cd.readUInt32LE(q+16))throw new Error('Metadata checksum mismatch');
-   }
-   return decodeXml(out);
+   if(h.readUInt32LE(0)!==0x04034b50)throw new Error('Invalid ZIP entry header');
+   const raw=read(en.off+30+h.readUInt16LE(26)+h.readUInt16LE(28),en.cs);
+   if(en.method===0)return raw;
+   if(en.method===8)return zlib.inflateRawSync(raw,{maxOutputLength:maxBytes});
+   throw new Error('Unsupported ZIP compression method '+en.method);
   }
-  const info=entries.filter(x=>isInfo(x.name)).sort((a,b)=>a.name.split('/').length-b.name.split('/').length)[0];
-  if(info)return {xml:get(info.name)};
-  if(/\.cbz$/i.test(file)) {
-   const comment=tail.subarray(e+22,e+22+tail.readUInt16LE(e+20)).toString('utf8');
-   const comicBookInfo=parseComicBookInfo(comment);
-   if(Object.keys(comicBookInfo).length)return {comicBookInfo};
-  }
+  return fn({entries,comment,size,get});
+ } finally {fs.closeSync(fd);}
+}
+function readZip(file) {
+ return withZip(file,({entries,comment,get})=>{
+  const info=entries.filter(x=>isInfo(x.name)).sort((a,b)=>a.name.split(/[\\/]/).length-b.name.split(/[\\/]/).length)[0];
+  if(info){const data=get(info.name);if(data)return {xml:decodeXml(data)};}
+  if(comment){const cbi=parseComicBookInfo(comment);if(Object.keys(cbi).length)return {comicBookInfo:cbi};}
   if(/\.epub$/i.test(file)) {
-   const container=get('META-INF/container.xml');
-   const m=container&&container.match(/<rootfile\b[^>]*\bfull-path\s*=\s*["']([^"']+)["']/i);
-   if(m) {
-    const opf=get(C.decode(m[1]));
+   const container=entries.find(x=>x.name.toLowerCase()==='meta-inf/container.xml');
+   if(container) {
+    const c=decodeXml(get(container.name)||Buffer.alloc(0));
+    const m=c.match(/full-path=["']([^"']+)["']/i);
+    const opf=m&&entries.find(x=>x.name===m[1]);
     if(opf) {
-     const tag=k=>{const x=opf.match(new RegExp('<dc:'+k+'(?:\\s[^>]*)?>([\\s\\S]*?)<\\/dc:'+k+'>','i'));return x?C.decode(x[1]).trim():'';};
-     const out={};
-     if(tag('title'))out.title=tag('title');
-     if(tag('publisher'))out.publisher=C.normalizePublisher(tag('publisher'));
-     if(C.normalizeDate(tag('date')))out.date=C.normalizeDate(tag('date'));
-     return {epub:out};
+     const xml=decodeXml(get(opf.name)||Buffer.alloc(0));
+     const tag=k=>{const r=xml.match(new RegExp('<(?:dc:)?'+k+'(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:dc:)?'+k+'\\s*>','i'));return r?C.decode(r[1]).trim():'';};
+     const epub={};
+     const title=tag('title'),pub=tag('publisher'),d=C.normalizeDate(tag('date'));
+     if(title)epub.series=title;if(pub)epub.publisher=C.normalizePublisher(pub);if(d)epub.date=d;
+     return {epub};
     }
    }
   }
   return null;
- } finally {fs.closeSync(fd);}
+ });
 }
 function readTar(file) {
  const fd=fs.openSync(file,'r');
  try {
-  const size=fs.fstatSync(fd).size;let pos=0,longName='';
-  while(pos+512<=size) {
-   const h=Buffer.alloc(512);fs.readSync(fd,h,0,512,pos);
-   if(h.every(b=>b===0))break;
-   const str=(a,b)=>h.subarray(a,b).toString('utf8').replace(/\0.*$/s,'');
-   const len=parseInt(str(124,136).trim()||'0',8);
-   if(!Number.isFinite(len)||len<0)break;
-   const type=String.fromCharCode(h[156]||48);
-   const prefix=str(345,500);
-   const name=longName||((prefix?prefix+'/':'')+str(0,100));
-   if((type==='L'||type==='x')&&len<=MAX) {
-    const b=Buffer.alloc(len);fs.readSync(fd,b,0,len,pos+512);
-    if(type==='L')longName=b.toString('utf8').replace(/\0.*$/s,'');
-    else {const m=b.toString('utf8').match(/(?:^|\n)\d+ path=([^\n]+)/);if(m)longName=m[1];}
-   } else {
-    if(isInfo(name)&&len<=MAX){const b=Buffer.alloc(len);fs.readSync(fd,b,0,len,pos+512);return {xml:decodeXml(b)};}
-    longName='';
+  const total=fs.fstatSync(fd).size,h=Buffer.alloc(512);let off=0;
+  while(off+512<=total) {
+   if(fs.readSync(fd,h,0,512,off)<512||h.every(b=>b===0))break;
+   const name=h.subarray(0,100).toString('utf8').replace(/\0.*$/,'');
+   const prefix=h.subarray(345,500).toString('utf8').replace(/\0.*$/,'');
+   const full=prefix?prefix+'/'+name:name;
+   const sz=parseInt(h.subarray(124,136).toString('ascii').replace(/\0.*$/,'').trim()||'0',8)||0;
+   off+=512;
+   if(isInfo(full)&&sz>0&&sz<=MAX) {
+    const b=Buffer.alloc(sz);fs.readSync(fd,b,0,sz,off);
+    return {xml:decodeXml(b)};
    }
-   pos+=512+Math.ceil(len/512)*512;
+   off+=Math.ceil(sz/512)*512;
   }
   return null;
- }finally{fs.closeSync(fd);}
+ } finally {fs.closeSync(fd);}
 }
-function run(cmd,args) {
- return new Promise((resolve,reject)=>execFile(cmd,args,{encoding:'buffer',timeout:12000,maxBuffer:MAX,windowsHide:true},(err,stdout)=>err?reject(err):resolve(stdout)));
+function readTarCover(file) {
+ const fd=fs.openSync(file,'r');
+ try {
+  const total=fs.fstatSync(fd).size,h=Buffer.alloc(512);let off=0;
+  const images=[];
+  while(off+512<=total) {
+   if(fs.readSync(fd,h,0,512,off)<512||h.every(b=>b===0))break;
+   const name=h.subarray(0,100).toString('utf8').replace(/\0.*$/,'');
+   const prefix=h.subarray(345,500).toString('utf8').replace(/\0.*$/,'');
+   const full=prefix?prefix+'/'+name:name;
+   const sz=parseInt(h.subarray(124,136).toString('ascii').replace(/\0.*$/,'').trim()||'0',8)||0;
+   off+=512;
+   if(isImage(full)&&sz>0)images.push({name:full,off,sz});
+   off+=Math.ceil(sz/512)*512;
+  }
+  images.sort((a,b)=>natSort(a.name,b.name));
+  if(!images.length)return {pageCount:0,coverName:'',buf:null};
+  const first=images[0];
+  let buf=null;
+  if(first.sz<=MAX_COVER){buf=Buffer.alloc(first.sz);fs.readSync(fd,buf,0,first.sz,first.off);}
+  return {pageCount:images.length,coverName:first.name,buf};
+ } finally {fs.closeSync(fd);}
 }
 function tools() {
  const list=[];
  if(process.platform==='win32') {
-  for(const base of [process.env.ProgramFiles,process.env['ProgramFiles(x86)'],process.env.ProgramW6432].filter(Boolean)) {
-   for(const p of [path.join(base,'7-Zip','7z.exe'),path.join(base,'WinRAR','UnRAR.exe')])if(fs.existsSync(p))list.push(p);
+  for(const e of ['ProgramFiles','ProgramFiles(x86)'])if(process.env[e]) {
+   for(const sub of [['7-Zip','7z.exe'],['WinRAR','UnRAR.exe']]) {
+    const p=path.join(process.env[e],...sub);if(fs.existsSync(p))list.push(p);
+   }
   }
- }
- list.push('unrar','7z','7zz','7za','bsdtar');
- if(process.platform==='win32')list.push('tar');
- return [...new Set(list)];
+  list.push('7z.exe','unrar.exe','tar.exe');
+ } else list.push('7z','7za','unrar','bsdtar');
+ return list;
 }
-async function external(file,commands=tools()) {
- for(const cmd of commands) {
-  const base=path.win32.basename(cmd).toLowerCase().replace(/\.exe$/,'');
+function run(cmd,args,maxBuf=MAX*2) {
+ return new Promise((resolve,reject)=>execFile(cmd,args,{encoding:'buffer',maxBuffer:maxBuf,timeout:8000,windowsHide:true},(err,out)=>{
+  if(err)reject(err);else resolve(out);
+ }));
+}
+async function externalListAndExtract(file,cmds,pickEntry,maxBuf=MAX*2) {
+ for(const cmd of cmds) {
+  const base=path.basename(cmd).toLowerCase().replace(/\.exe$/,'');
   try {
    let names=[];
    if(base==='unrar') {
-    names=(await run(cmd,['lb','-p-', '--',file])).toString('utf8').split(/\r?\n/);
+    names=(await run(cmd,['lb','-p-','--',file],maxBuf)).toString('utf8').split(/\r?\n/).filter(Boolean);
    } else if(base==='bsdtar'||base==='tar') {
-    names=(await run(cmd,['-tf',file])).toString('utf8').split(/\r?\n/);
+    names=(await run(cmd,['-tf',file],maxBuf)).toString('utf8').split(/\r?\n/).filter(Boolean);
    } else {
-    const listing=(await run(cmd,['l','-slt','-ba','-p-',file])).toString('utf8');
-    names=listing.split(/\r?\n/).filter(l=>l.startsWith('Path = ')).map(l=>l.slice(7));
+    const listing=(await run(cmd,['l','-slt','-ba','-p-',file],maxBuf)).toString('utf8');
+    names=listing.split(/\r?\n/).filter(l=>l.startsWith('Path = ')).map(l=>l.slice(7)).filter(Boolean);
    }
-   const name=names.filter(isInfo).sort((a,b)=>a.split(/[\\/]/).length-b.split(/[\\/]/).length)[0];
-   if(!name)return null;
-   let data;
-   if(base==='unrar')data=await run(cmd,['p','-inul','-p-','--',file,name]);
-   else if(base==='bsdtar'||base==='tar')data=await run(cmd,['-xOf',file,'--',name]);
-   else data=await run(cmd,['e','-so','-spd','-p-',file,name]);
-   const meta=C.parseComicInfo(decodeXml(data));
-   if(Object.keys(meta).length)return {xml:decodeXml(data)};
-  } catch(e) { /* Try the next installed extractor, then use the filename. */ }
+   const picked=pickEntry(names);
+   if(!picked)return null;
+   if(!picked.name)return picked;
+   let data=null;
+   if(base==='unrar')data=await run(cmd,['p','-inul','-p-','--',file,picked.name],maxBuf);
+   else if(base==='bsdtar'||base==='tar')data=await run(cmd,['-xOf',file,'--',picked.name],maxBuf);
+   else data=await run(cmd,['e','-so','-spd','-p-',file,picked.name],maxBuf);
+   return Object.assign({},picked,{data});
+  } catch(e) { /* Try the next installed extractor. */ }
+ }
+ return null;
+}
+async function external(file,cmds) {
+ const res=await externalListAndExtract(file,cmds,names=>{
+  const name=names.filter(isInfo).sort((a,b)=>a.split(/[\\/]/).length-b.split(/[\\/]/).length)[0];
+  return name?{name}:null;
+ });
+ if(res&&res.data) {
+  const meta=C.parseComicInfo(decodeXml(res.data));
+  if(Object.keys(meta).length)return {xml:decodeXml(res.data)};
  }
  return null;
 }
@@ -204,4 +251,45 @@ async function extract(file,opts={}) {
   return {meta:{},source:''};
  }catch(e){return {meta:{},source:'',warning:'Could not read embedded metadata; using filename. '+e.message};}
 }
-module.exports={extract,readZip,parseComicBookInfo};
+async function extractCover(file,opts={}) {
+ let size=0,magic=Buffer.alloc(8);
+ try {
+  size=fs.statSync(file).size;
+  const fd=fs.openSync(file,'r');
+  try{fs.readSync(fd,magic,0,8,0);}finally{fs.closeSync(fd);}
+ }catch(e){return {dataUrl:'',mimeType:'',pageCount:0,size,coverName:'',error:e.message};}
+ try {
+  let pageCount=0,coverName='',buf=null;
+  if(magic[0]===0x50&&magic[1]===0x4b&&!/\.epub$/i.test(file)) {
+   const r=withZip(file,({entries,get})=>{
+    const imgs=entries.filter(x=>isImage(x.name)).sort((a,b)=>natSort(a.name,b.name));
+    if(!imgs.length)return {pageCount:0,coverName:'',buf:null};
+    let data=null;
+    try{data=get(imgs[0].name,MAX_COVER);}catch{}
+    return {pageCount:imgs.length,coverName:imgs[0].name,buf:data};
+   });
+   pageCount=r.pageCount;coverName=r.coverName;buf=r.buf;
+  } else if(/\.cbt$/i.test(file)) {
+   const r=readTarCover(file);
+   pageCount=r.pageCount;coverName=r.coverName;buf=r.buf;
+  } else if(/\.(cbr|cb7)$/i.test(file)) {
+   const r=await externalListAndExtract(file,opts.commands||tools(),names=>{
+    const imgs=names.filter(isImage).sort(natSort);
+    return {pageCount:imgs.length,name:imgs[0]||''};
+   },MAX_COVER);
+   if(r){pageCount=r.pageCount||0;coverName=r.name||'';buf=r.data||null;}
+  }
+  if(!buf||!buf.length)return {dataUrl:'',mimeType:'',pageCount,size,coverName};
+  let mimeType=mimeForImage(coverName,buf);
+  let dataUrl='';
+  if(typeof opts.resize==='function') {
+   try {
+    const resized=opts.resize(buf,mimeType);
+    if(resized&&resized.dataUrl){dataUrl=resized.dataUrl;mimeType=resized.mimeType||mimeType;}
+   }catch{}
+  }
+  if(!dataUrl)dataUrl='data:'+mimeType+';base64,'+buf.toString('base64');
+  return {dataUrl,mimeType,pageCount,size,coverName};
+ }catch(e){return {dataUrl:'',mimeType:'',pageCount:0,size,coverName:'',error:e.message};}
+}
+module.exports={extract,extractCover,readZip,parseComicBookInfo};

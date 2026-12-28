@@ -1,11 +1,20 @@
 'use strict';
-const {app,BrowserWindow,dialog,ipcMain,shell,Menu,net}=require('electron');
+const {app,BrowserWindow,dialog,ipcMain,shell,Menu,net,nativeImage}=require('electron');
 const path=require('path');
 const {createHost}=require('./host');
 const {createInstaller}=require('./installer');
 const SHOT=process.env.CR_SHOT_SCRIPT||null;
 let win,host,installer;
 if(process.env.CR_USERDATA)app.setPath('userData',process.env.CR_USERDATA);
+function resizeCover(buf) {
+ try {
+  const img=nativeImage.createFromBuffer(buf);
+  if(img.isEmpty())return null;
+  const sz=img.getSize();
+  const out=sz.width>320?img.resize({width:320,quality:'good'}):img;
+  return {dataUrl:'data:image/jpeg;base64,'+out.toJPEG(82).toString('base64'),mimeType:'image/jpeg'};
+ }catch{return null;}
+}
 function createWindow() {
  win=new BrowserWindow({width:+process.env.CR_W||1440,height:+process.env.CR_H||900,minWidth:900,minHeight:620,
   backgroundColor:'#101216',title:'Comic Renamer',autoHideMenuBar:true,show:!SHOT||!!process.env.CR_SHOW,
@@ -23,16 +32,29 @@ app.whenReady().then(()=>{
   dataDir:path.join(app.getPath('userData'),'data'),
   cacheFile:path.join(app.getPath('userData'),'lookup-cache.json'),
   fetch:(u,o)=>net.fetch(u,o),
+  resizeCover,
+  trashItem:p=>shell.trashItem(p),
   progress:p=>{if(win&&!win.isDestroyed())win.webContents.send('cr:progress',p);},
   pickFolder:async()=>{
    if(process.env.CR_PICK)return process.env.CR_PICK;
    const r=await dialog.showOpenDialog(win,{title:'Choose your comic book folder',properties:['openDirectory','dontAddToRecent']});
    return r.canceled||!r.filePaths.length?null:r.filePaths[0];
   },
+  pickOutputFolder:async()=>{
+   if(process.env.CR_PICK_OUT)return process.env.CR_PICK_OUT;
+   const r=await dialog.showOpenDialog(win,{title:'Choose output base folder',properties:['openDirectory','createDirectory','dontAddToRecent']});
+   return r.canceled||!r.filePaths.length?null:r.filePaths[0];
+  },
   pickFiles:async()=>{
    const r=await dialog.showOpenDialog(win,{title:'Add comic books',properties:['openFile','multiSelections','dontAddToRecent'],
     filters:[{name:'Comic books',extensions:['cbz','cbr','cb7','cbt','pdf','epub']}]});
    return r.canceled?[]:r.filePaths;
+  },
+  pickGcdFile:async()=>{
+   if(process.env.CR_PICK_GCD)return process.env.CR_PICK_GCD;
+   const r=await dialog.showOpenDialog(win,{title:'Import Grand Comics Database (.zip or .db)',properties:['openFile','dontAddToRecent'],
+    filters:[{name:'GCD SQLite Database or ZIP',extensions:['db','sqlite','sqlite3','zip']}]});
+   return r.canceled||!r.filePaths.length?null:r.filePaths[0];
   }
  });
  installer=createInstaller({
@@ -56,9 +78,10 @@ app.whenReady().then(()=>{
     await installer.uninstall();setTimeout(()=>app.quit(),200);return {ok:true,v:true};
    }
    if(method==='openHelp'){await shell.openExternal('https://comicvine.gamespot.com/api/');return {ok:true,v:true};}
+   if(method==='openGcdDownload'){await shell.openExternal('https://www.comics.org/download/');return {ok:true,v:true};}
    return {ok:true,v:await host.call(String(method),args)};
   }catch(e){return {ok:false,v:(e&&e.message)||String(e)};}
  });
  createWindow();
 });
-app.on('window-all-closed',()=>app.quit());
+app.on('window-all-closed',()=>{if(host)host.close();app.quit();});
