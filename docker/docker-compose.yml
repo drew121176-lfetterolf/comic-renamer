@@ -1,0 +1,16 @@
+services:
+  comic-renamer:
+    image: ghcr.io/drew121176-lfetterolf/comic-renamer:latest
+    container_name: comic-renamer
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      - PUID=99
+      - PGID=100
+      - UMASK=000
+      - PORT=8787
+      - TZ=America/Denver
+    volumes:
+      - /mnt/user/Comics:/comics
+      - /mnt/user/appdata/comic-renamer:/config

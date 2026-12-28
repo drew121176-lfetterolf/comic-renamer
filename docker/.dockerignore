@@ -1,0 +1,6 @@
+node_modules
+test
+screenshots
+*.log
+.git
+.DS_Store

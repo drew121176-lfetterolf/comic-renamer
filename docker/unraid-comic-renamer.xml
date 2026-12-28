@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>comic-renamer</Name>
+  <Repository>ghcr.io/drew121176-lfetterolf/comic-renamer:latest</Repository>
+  <Registry>https://ghcr.io/drew121176-lfetterolf/comic-renamer</Registry>
+  <Network>bridge</Network>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/drew121176-lfetterolf/comic-renamer</Support>
+  <Project>https://github.com/drew121176-lfetterolf/comic-renamer</Project>
+  <Overview>Comic Renamer server and Web UI for Unraid. Scans, looks up metadata (Comic Vine, local comics.org GCD SQLite, Metron, Wikipedia, Open Library), compares duplicate/variant conflicts side-by-side with cover images, and renames/organizes comic libraries. Also pairs with the Comic Renamer Android app in Remote (Unraid Docker) mode.</Overview>
+  <Category>MediaApp:Books Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8787]/</WebUI>
+  <Icon>https://raw.githubusercontent.com/drew121176-lfetterolf/comic-renamer/main/docker/public/logo.png</Icon>
+  <Config Name="Web UI &amp; API Port" Target="8787" Default="8787" Mode="tcp" Description="Port for the Web UI and Android Remote API" Type="Port" Display="always" Required="true" Mask="false">8787</Config>
+  <Config Name="Comics Library" Target="/comics" Default="/mnt/user/Comics" Mode="rw" Description="Your Unraid Comics share" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/Comics</Config>
+  <Config Name="AppData Config" Target="/config" Default="/mnt/user/appdata/comic-renamer" Mode="rw" Description="Stores settings, lookup cache, and optional local comics.org GCD .db file" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/comic-renamer</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="Unraid nobody user ID (99)" Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Unraid users group ID (100)" Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="UMASK" Target="UMASK" Default="000" Mode="" Description="File permissions mask so Windows SMB shares stay writable" Type="Variable" Display="advanced" Required="false" Mask="false">000</Config>
+</Container>
