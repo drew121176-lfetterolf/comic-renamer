@@ -72,6 +72,9 @@ module.exports=async(win,{app,host})=>{
   await click('[data-a=batchSearch]');await until('!draft.working');
   await click('[data-batch-match="0"]');
   await click('#bUse_series');
+  assert.equal(await ev("document.querySelector('#bRefetch').checked"),true);
+  await click('#bRefetch');
+  assert.equal(await ev("document.querySelector('#bRefetch').checked"),false);
   await click('#bRefetch');await until('!draft.working');
   assert.match(await ev("document.querySelector('#batchPreview').innerText"),/2012-04-11/);
   await click('[data-a=saveBatch]');await until('!modal');

@@ -17,7 +17,7 @@ module.exports=async(win,{app,host})=>{
  try{
   await sleep(700);await until('!busy');
   await click('[data-a=pick]');await until('!busy&&S.rows.length===9');
-  assert.match(await ev("document.querySelector('h1').textContent"),/v1\.1\.2/);
+  assert.match(await ev("document.querySelector('h1').textContent"),/v1\.1\.3/);
   assert.deepEqual(await ev("[...document.querySelectorAll('[data-filter]')].map(b=>b.dataset.filter)"),['all','ready','missing','conflict','unchanged']);
   const groups={};
   for(const t of ['all','ready','missing','conflict','unchanged'])groups[t]=sorted(await ev('C.tabRows(S.rows,'+JSON.stringify(t)+').map(r=>r.id)'));
@@ -42,7 +42,8 @@ module.exports=async(win,{app,host})=>{
 
    const queries=[];
    net.fetch=async url=>{
-    const u=new URL(url);queries.push(u.searchParams.get('title')||u.searchParams.get('gsrsearch')||u.searchParams.get('name')||'');
+    const u=new URL(url);const gcd=u.hostname==='www.comics.org'&&u.pathname.match(/^\/api\/series\/name\/(.+)\/$/);
+    queries.push(gcd?decodeURIComponent(gcd[1]):u.searchParams.get('title')||u.searchParams.get('gsrsearch')||u.searchParams.get('name')||'');
     return {ok:true,json:async()=>u.hostname==='en.wikipedia.org'?{query:{pages:{}}}:{docs:[]}};
    };
    await click('[data-a=lookup]');await until('!busy');

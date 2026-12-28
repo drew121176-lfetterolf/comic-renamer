@@ -21,6 +21,7 @@ app.whenReady().then(()=>{
  Menu.setApplicationMenu(null);
  host=createHost({
   dataDir:path.join(app.getPath('userData'),'data'),
+  cacheFile:path.join(app.getPath('userData'),'lookup-cache.json'),
   fetch:(u,o)=>net.fetch(u,o),
   progress:p=>{if(win&&!win.isDestroyed())win.webContents.send('cr:progress',p);},
   pickFolder:async()=>{
