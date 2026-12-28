@@ -5,7 +5,8 @@ const {extract,extractCover}=require('./archive');
 const {writeComicInfo}=require('./comicinfo-writer');
 const {createLookup,mergeOnline}=require('./lookup');
 const {verifyGcdDb,extractGcdZip,createLocalGcd}=require('./gcd-local');
-const SKIP=/^(\$RECYCLE\.BIN|System Volume Information|@eaDir|#recycle|#snapshot|\.Trash.*|\.recycle)$/i;
+const DELETED_DIR='_Deleted_Duplicates';
+const SKIP=/^(\$RECYCLE\.BIN|System Volume Information|@eaDir|#recycle|#snapshot|\.Trash.*|\.recycle|_Deleted_Duplicates)$/i;
 const key=p=>{const r=path.resolve(p);return process.platform==='win32'?r.toLowerCase():r;};
 function exists(p){try{fs.lstatSync(p);return true;}catch(e){if(e.code==='ENOENT')return false;throw e;}}
 function normalizeInput(p) {
@@ -316,6 +317,7 @@ function createHost(opts) {
    paths=paths.map(normalizeInput);
    const files=[],seen=new Set(),warnings=[];
    const walk=(p,explicit)=>{
+     if(path.resolve(p).split(path.sep).some(part=>part.toLowerCase()===DELETED_DIR.toLowerCase()))return;
      let st;
      try{st=explicit?fs.statSync(p):fs.lstatSync(p);}catch(e){if(explicit)throw new Error('Cannot open '+p+'. Check that the drive or network share is connected.');warnings.push('Cannot read '+p);return;}
      if(st.isSymbolicLink())return;
@@ -530,6 +532,94 @@ function createHost(opts) {
    return groups;
  }
 
+ function resolvedIds(group) {
+   const ids=new Set(group.map(r=>r.id));
+   return rows.filter(r=>ids.has(r.id)).map(r=>r.id);
+ }
+ function removeDeletedRows(deletions) {
+   const ids=new Set(deletions.map(d=>d.id));
+   rows=rows.filter(r=>!ids.has(r.id));
+   for(const d of deletions)delete remembered[key(d.path)];
+ }
+ async function deleteDuplicate(r) {
+   if(!exists(r.path))throw new Error('This comic file no longer exists.');
+   let trashError=null;
+   try {
+     if(typeof opts.trashItem!=='function')throw new Error('Recycle Bin action is unavailable.');
+     const result=await opts.trashItem(r.path);
+     if(result===false)throw new Error('Failed to perform delete operation');
+   }catch(e){trashError=e;}
+   if(!trashError||!exists(r.path)) {
+     return {id:r.id,name:path.basename(r.path),path:r.path,method:'recycle-bin',folder:'',folderName:'Recycle Bin',destination:''};
+   }
+   const folder=path.join(path.dirname(r.path),DELETED_DIR);
+   try {
+     if(exists(folder)) {
+       const st=fs.lstatSync(folder);
+       if(st.isSymbolicLink()||!st.isDirectory())throw new Error(folder+' is not a regular folder.');
+     }else fs.mkdirSync(folder);
+     const name=path.basename(r.path),ext=path.extname(name),base=name.slice(0,name.length-ext.length);
+     const listing=fs.readdirSync(folder);
+     let destination='';
+     for(let n=1;;n++) {
+       const addition=n===1?'':' ('+n+')';
+       let stem=base;
+       while(Buffer.byteLength(stem+addition+ext,'utf8')>255&&stem.length)stem=stem.slice(0,-1);
+       stem=stem.replace(/[\uD800-\uDBFF]$/,'');
+       const candidate=path.join(folder,stem+addition+ext);
+       if(!conflictOnDisk(r.path,candidate,listing)){destination=candidate;break;}
+     }
+     safeMove(r.path,destination);
+     return {id:r.id,name,path:r.path,method:'backup-folder',folder,folderName:DELETED_DIR,destination};
+   }catch(e) {
+     throw new Error('Could not move '+path.basename(r.path)+' to the Recycle Bin ('+trashError.message+') or to '+DELETED_DIR+' ('+e.message+').');
+   }
+ }
+ function applyKeepBoth(groupRows,st,requestedKeep) {
+   const items=groupRows.map(r=>{
+     let cov={size:0,pageCount:0};
+     try{
+       const cs=fs.statSync(r.path);cov.size=cs.size;
+       const cached=coverCache.get(key(r.path)+'|'+cs.mtimeMs+'|'+cs.size);
+       if(cached)cov=cached;
+     }catch{}
+     return {id:r.id,size:cov.size||0,pageCount:cov.pageCount||0,format:path.extname(r.path).toLowerCase(),tags:C.detectVariantTags(r.name)};
+   });
+   const requested=requestedKeep?Number(requestedKeep):null;
+   const keepId=requested&&groupRows.some(r=>r.id===requested)?requested:classifyConflictGroup(items).suggestedKeepId;
+   const usedSuffixes=new Set();
+   let copyNum=2;
+   const pickSuffix=tags=>{
+     const preferred=tags.find(t=>/^(?:c2c|\d+\s*covers|multiple\s*covers|variant(?:\s*cover)?|director's\s*cut|digital|upscaled|hybrid)$/i.test(t));
+     if(preferred&&!usedSuffixes.has(preferred.toLowerCase())){usedSuffixes.add(preferred.toLowerCase());return preferred;}
+     while(usedSuffixes.has('copy '+copyNum))copyNum++;
+     const label='Copy '+copyNum++;
+     usedSuffixes.add(label.toLowerCase());
+     return label;
+   };
+   const reserved=new Set(st.rows.map(r=>r.conflictKey));
+   const listings=new Map();
+   let updated=0;
+   for(const gr of groupRows) {
+     if(gr.id===keepId)continue;
+     const live=getRow(gr.id);
+     const tags=C.detectVariantTags(gr.name);
+     let suffix=pickSuffix(tags);
+     for(let attempt=0;attempt<10000;attempt++) {
+       const t=computeTarget(Object.assign({},live,{meta:Object.assign({},live.meta,{suffix})}));
+       const d=path.dirname(t.target);
+       if(!listings.has(d)){try{listings.set(d,fs.readdirSync(d));}catch{listings.set(d,[]);}}
+       const k=key(t.target);
+       if(!reserved.has(k)&&!conflictOnDisk(live.path,t.target,listings.get(d))){reserved.add(k);break;}
+       suffix=pickSuffix([]);
+     }
+     live.meta.suffix=suffix;
+     live.source='Manual';live.manual=true;live.error='';
+     remember(live);
+     updated++;
+   }
+   return updated;
+ }
  const M={
    state(){return view();},
    filePath(a){const r=getRow(a.id);if(!exists(r.path))throw new Error('This comic file no longer exists.');return r.path;},
@@ -593,13 +683,62 @@ function createHost(opts) {
      const rowView=st.rows.find(x=>x.id===r.id);
      if(!rowView||rowView.status!=='Conflict')throw new Error('This comic is not in a conflict group.');
      const groupRows=st.rows.filter(x=>x.status==='Conflict'&&x.conflictKey===rowView.conflictKey);
-     if(groupRows.length<=1)throw new Error('At least one copy must be kept in every conflict group.');
-     if(typeof opts.trashItem!=='function')throw new Error('Recycle Bin action is unavailable.');
-     await opts.trashItem(r.path);
-     rows=rows.filter(x=>x.id!==r.id);
-     delete remembered[key(r.path)];
+     if(groupRows.length<=1||!groupRows.some(x=>x.id!==r.id&&exists(x.path)))throw new Error('At least one copy must be kept in every conflict group.');
+     const deletion=await deleteDuplicate(r);
+     removeDeletedRows([deletion]);
      persistMemory();
-     return Object.assign(view(),{trashed:path.basename(r.path)});
+     return Object.assign(view(),{trashed:path.basename(r.path),deletion,method:deletion.method,folder:deletion.folder,folderName:deletion.folderName,resolvedIds:resolvedIds(groupRows)});
+   },
+   async trashConflicts(a) {
+     const ids=new Set((a.ids||[]).map(Number));
+     if(!ids.size)throw new Error('Select at least one conflicting comic.');
+     const st=view(),groups=new Map();
+     for(const r of st.rows) {
+       if(r.status!=='Conflict')continue;
+       if(!groups.has(r.conflictKey))groups.set(r.conflictKey,[]);
+       groups.get(r.conflictKey).push(r);
+     }
+     const deletions=[],protectedCopies=[],errors=[],affected=[];
+     for(const group of groups.values()) {
+       let chosen=group.filter(r=>ids.has(r.id));
+       if(!chosen.length)continue;
+       affected.push(...group);
+       const available=group.filter(r=>exists(r.path));
+       if(!available.some(r=>!ids.has(r.id))) {
+         const candidates=available.length?available:group;
+         let keepId=candidates[0].id;
+         if(candidates.length>1) {
+           const items=[];
+           for(const r of candidates) {
+             let cov={size:0,pageCount:0};
+             try{cov=await getCachedCover(r.path);}catch{try{cov.size=fs.statSync(r.path).size;}catch{}}
+             items.push({id:r.id,size:cov.size||0,pageCount:cov.pageCount||0,format:path.extname(r.path).toLowerCase(),tags:C.detectVariantTags(r.name)});
+           }
+           const suggested=classifyConflictGroup(items).suggestedKeepId;
+           if(candidates.some(r=>r.id===suggested))keepId=suggested;
+         }
+         const kept=group.find(r=>r.id===keepId);
+         protectedCopies.push({id:kept.id,name:kept.name,path:kept.path});
+         chosen=chosen.filter(r=>r.id!==keepId);
+       }
+       for(const r of chosen) {
+         try {
+           if(!group.some(x=>x.id!==r.id&&rows.some(live=>live.id===x.id)&&exists(x.path)))throw new Error('At least one copy must be kept in every conflict group.');
+           const deletion=await deleteDuplicate(getRow(r.id));
+           deletions.push(deletion);
+           removeDeletedRows([deletion]);
+         }catch(e){errors.push({id:r.id,name:r.name,error:e.message});}
+       }
+     }
+     if(deletions.length)persistMemory();
+     return Object.assign(view(),{
+       deletions,protectedCopies,errors,
+       deleted:deletions.length,
+       recycleBinCount:deletions.filter(d=>d.method==='recycle-bin').length,
+       backupFolderCount:deletions.filter(d=>d.method==='backup-folder').length,
+       backupFolders:[...new Set(deletions.filter(d=>d.method==='backup-folder').map(d=>d.folder))],
+       resolvedIds:resolvedIds(affected)
+     });
    },
    keepBothConflict(a) {
      const st=view();
@@ -611,33 +750,30 @@ function createHost(opts) {
        if(rv)groupRows=st.rows.filter(x=>x.status==='Conflict'&&x.conflictKey===rv.conflictKey);
      }
      if(groupRows.length<2)throw new Error('Need at least two conflicting files to keep both.');
-     const items=groupRows.map(r=>{
-       let sz=0;try{sz=fs.statSync(r.path).size;}catch{}
-       return {id:r.id,size:sz,pageCount:0,format:path.extname(r.path).toLowerCase(),tags:C.detectVariantTags(r.name)};
-     });
-     const keepId=a.keepId?Number(a.keepId):classifyConflictGroup(items).suggestedKeepId;
-     const usedSuffixes=new Set();
-     let copyNum=2;
-     const pickSuffix=tags=>{
-       const preferred=tags.find(t=>/^(?:c2c|\d+\s*covers|multiple\s*covers|variant(?:\s*cover)?|director's\s*cut|digital|upscaled|hybrid)$/i.test(t));
-       if(preferred&&!usedSuffixes.has(preferred.toLowerCase())){usedSuffixes.add(preferred.toLowerCase());return preferred;}
-       while(usedSuffixes.has('copy '+copyNum))copyNum++;
-       const label='Copy '+copyNum++;
-       usedSuffixes.add(label.toLowerCase());
-       return label;
-     };
-     let updated=0;
-     for(const gr of groupRows) {
-       if(gr.id===keepId)continue;
-       const live=getRow(gr.id);
-       const tags=C.detectVariantTags(gr.name);
-       live.meta.suffix=pickSuffix(tags);
-       live.source='Manual';live.manual=true;live.error='';
-       remember(live);
-       updated++;
-     }
+     const updated=applyKeepBoth(groupRows,st,a.keepId);
      persistMemory();
-     return Object.assign(view(),{updated});
+     return Object.assign(view(),{updated,resolvedIds:resolvedIds(groupRows)});
+   },
+   keepBothConflicts(a) {
+     const ids=new Set((a.ids||[]).map(Number));
+     if(!ids.size)throw new Error('Select at least one conflicting comic.');
+     const st=view(),groups=new Map();
+     for(const r of st.rows) {
+       if(r.status!=='Conflict')continue;
+       if(!groups.has(r.conflictKey))groups.set(r.conflictKey,[]);
+       groups.get(r.conflictKey).push(r);
+     }
+     let updated=0,resolvedGroups=0,skippedGroups=0;
+     const affected=[];
+     for(const group of groups.values()) {
+       if(!group.some(r=>ids.has(r.id)))continue;
+       if(group.length<2){skippedGroups++;continue;}
+       updated+=applyKeepBoth(group,st);
+       resolvedGroups++;
+       affected.push(...group);
+     }
+     if(updated)persistMemory();
+     return Object.assign(view(),{updated,resolvedGroups,skippedGroups,resolvedIds:resolvedIds(affected)});
    },
    scan,
    clear(){rows=[];root='';lastPaths=[];return view();},

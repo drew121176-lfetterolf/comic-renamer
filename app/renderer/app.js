@@ -4,7 +4,7 @@ let S={rows:[],settings:Object.assign({},C.DEFAULTS),root:'',canUndo:false};
 let installInfo=null,installWorking=false;
 let selected=new Set(),busy=false,filter='all',query='',modal=null,draft=null,progress=null,toastTimer;
 const coverClientCache=new Map();
-let hoverTimer=null,hoverRowId=null,conflictGroups=null,conflictsLoading=false;
+let hoverTimer=null,hoverRowId=null,conflictGroups=null,conflictsLoading=false,conflictGeneration=0;
 const $=s=>document.querySelector(s);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const slug=s=>String(s).toLowerCase().replace(/[^a-z0-9]/g,'');
@@ -16,7 +16,7 @@ function accept(v,reset=false) {
   if(reset)selected=new Set();
   for(const id of [...selected])if(!S.rows.some(r=>r.id===id))selected.delete(id);
   for(const r of S.rows)if(!old.has(r.id)||reset){if(r.canRename)selected.add(r.id);}
-  conflictGroups=null;
+  conflictGroups=null;conflictGeneration++;
   if(filter==='conflict'&&S.rows.some(r=>r.status==='Conflict'))loadConflictDetails();
  }
 }
@@ -74,7 +74,7 @@ function render() {
  const scopeLabel=TAB_LABELS[filter]||'All comics';
  $('#app').innerHTML=`
  <header>
-  <div class="brand"><img src="logo.png" alt=""><div><h1>Comic Renamer <span>v1.1.4</span></h1><p>Organize your comic library</p></div></div>
+  <div class="brand"><img src="logo.png" alt=""><div><h1>Comic Renamer <span>v1.1.5</span></h1><p>Organize your comic library</p></div></div>
   <nav><button data-a="undo" ${dis()} ${!S.canUndo?'disabled':''}>↶ Undo Last Batch</button><button data-a="settings" ${dis()}>⚙ Settings</button></nav>
  </header>
  <main>
@@ -103,7 +103,7 @@ function render() {
     <progress id="lookupProgressBar" max="${progress&&progress.total||1}" value="${progress&&progress.current||0}"></progress>
     <div id="lookupProgressNotice" class="hint">${esc(progress&&progress.notice||'')}</div>
    </div>
-   <div class="tablewrap">
+   <div class="tablewrap ${filter==='conflict'?'conflicts-wrap':''}">
    ${S.rows.length?(filter==='conflict'&&rows.length?renderConflictsHTML(rows):`
     <table><colgroup><col style="width:42px"><col style="width:25%"><col style="width:28%"><col style="width:10%"><col style="width:10%"><col style="width:9%"><col style="width:12%"><col style="width:82px"></colgroup>
     <thead><tr><th><input type="checkbox" id="selectAll" aria-label="Select all visible comics" title="Select or deselect comics in ${esc(scopeLabel)}" ${all?'checked':''} ${dis()}></th><th>Original Filename</th><th>Proposed New Name</th><th>Metadata Source</th><th>Publisher</th><th>Original Date</th><th>Status</th><th></th></tr></thead>
@@ -522,14 +522,45 @@ async function handle(a,el) {
  if(a==='trashConflict'){
   const id=+el.dataset.id;
   const v=await act('trashConflict',{id});
-  if(v){toast('Moved '+v.trashed+' to Recycle Bin.');}
+  if(v){
+   clearResolvedSelection(v);
+   const where=v.method==='backup-folder'?'_Deleted_Duplicates ('+v.folder+')':'Recycle Bin';
+   toast('Moved '+v.trashed+' to '+where+'.');
+  }
+  return;
+ }
+ if(a==='trashConflicts'){
+  const ids=activeSelection().filter(r=>r.status==='Conflict').map(r=>r.id);
+  if(!ids.length)return;
+  const v=await act('trashConflicts',{ids});
+  if(v){
+   clearResolvedSelection(v);
+   const parts=[];
+   if(v.recycleBinCount)parts.push('Moved '+v.recycleBinCount+' comic'+(v.recycleBinCount===1?'':'s')+' to Recycle Bin.');
+   if(v.backupFolderCount)parts.push('Moved '+v.backupFolderCount+' comic'+(v.backupFolderCount===1?'':'s')+' to _Deleted_Duplicates'+(v.backupFolders.length===1?' ('+v.backupFolders[0]+')':' folders beside the original files')+'.');
+   if(v.protectedCopies.length)parts.push('One copy per group was kept safe ('+v.protectedCopies.length+' protected).');
+   if(v.errors.length)parts.push(v.errors.length+' could not be deleted: '+v.errors[0].error);
+   toast(parts.join(' ')||'No comics were deleted.',!!v.errors.length);
+  }
   return;
  }
  if(a==='keepBothConflict'){
   const ck=el.dataset.conflictKey;
   const keepId=el.dataset.keepId?+el.dataset.keepId:undefined;
   const v=await act('keepBothConflict',{conflictKey:ck,keepId});
-  if(v){toast('Added distinguishing suffix to '+v.updated+' file(s).');}
+  if(v){clearResolvedSelection(v);toast('Added distinguishing suffix to '+v.updated+' file(s).');}
+  return;
+ }
+ if(a==='keepBothConflicts'){
+  const ids=activeSelection().filter(r=>r.status==='Conflict').map(r=>r.id);
+  if(!ids.length)return;
+  const v=await act('keepBothConflicts',{ids});
+  if(v){
+   clearResolvedSelection(v);
+   let msg=v.resolvedGroups?'Kept all copies in '+v.resolvedGroups+' conflict group'+(v.resolvedGroups===1?'':'s')+' and added distinguishing suffixes to '+v.updated+' file(s).':'No conflict groups were resolved.';
+   if(v.skippedGroups)msg+=' Skipped '+v.skippedGroups+' group(s) with only one scanned copy; edit that comic to resolve its destination conflict.';
+   toast(msg,!v.resolvedGroups);
+  }
   return;
  }
  if(a==='testKey'){
@@ -569,6 +600,17 @@ document.addEventListener('click',async e=>{
   updateEdit();return;
  }
  if(el.dataset.a)try{await handle(el.dataset.a,el);}catch(err){modalError(err);}
+});
+document.addEventListener('click',e=>{
+ if(busy||modal||e.defaultPrevented)return;
+ const target=e.target instanceof Element?e.target:null;
+ if(!target)return;
+ const card=target.closest('.conflict-card[data-conflict-card]');
+ if(!card)return;
+ if(target.closest('button,input,select,textarea,a,label,[role="button"],[role="link"],[data-a],[contenteditable="true"]'))return;
+ const id=Number(card.dataset.conflictCard);
+ C.setSelection(S.rows,selected,filter,query,!selected.has(id),id);
+ render();
 });
 document.addEventListener('input',e=>{
  if(e.target.id==='search'){query=e.target.value;render();return;}
@@ -656,18 +698,41 @@ document.addEventListener('click',async e=>{
 H.call('installStatus').then(v=>{installInfo=v;refreshInstallUI();}).catch(()=>{});
 
 
+function clearResolvedSelection(v) {
+ for(const id of v.resolvedIds||[]) {
+   const r=S.rows.find(x=>x.id===id);
+   if(r&&r.status!=='Conflict')selected.delete(id);
+ }
+ render();
+}
 async function loadConflictDetails() {
  if(conflictsLoading)return;
  conflictsLoading=true;
+ let generation=conflictGeneration;
  try {
-  const res=await H.call('conflictDetails');
-  conflictGroups=res&&res.groups?res.groups:[];
- }catch{conflictGroups=[];}
- finally{conflictsLoading=false;if(filter==='conflict')render();}
+  for(let attempt=0;attempt<20;attempt++) {
+   generation=conflictGeneration;
+   try {
+    const res=await H.call('conflictDetails');
+    if(generation!==conflictGeneration)continue;
+    conflictGroups=res&&res.groups?res.groups:[];
+    break;
+   }catch(e) {
+    if(generation!==conflictGeneration||(e&&/Another operation is in progress/.test(e.message||''))) {
+     await new Promise(resolve=>setTimeout(resolve,100));
+     continue;
+    }
+    conflictGroups=[];break;
+   }
+  }
+ }finally{conflictsLoading=false;if(filter==='conflict')render();}
 }
 function renderConflictsHTML(visibleConflictRows) {
  const allChecked=visibleConflictRows.length>0&&visibleConflictRows.every(r=>selected.has(r.id));
- const headerBar=`<div class="conflicts-toolbar"><label class="check"><input type="checkbox" id="selectAll" aria-label="Select all visible conflicts" ${allChecked?'checked':''} ${dis()}> Select all conflicts (${visibleConflictRows.length})</label><span class="muted">Compare Page 1 covers, file sizes, and page counts side by side. At least one copy is always kept.</span></div>`;
+ const count=visibleConflictRows.filter(r=>selected.has(r.id)).length;
+ const countLabel=count?' ('+count+')':'';
+ const disabled=busy||!count?'disabled':'';
+ const headerBar=`<div class="conflicts-toolbar"><label class="check"><input type="checkbox" id="selectAll" aria-label="Select all visible conflicts" ${allChecked?'checked':''} ${dis()}> Select all conflicts (${visibleConflictRows.length})</label><span class="muted">Click a card to select it. At least one copy is always kept.</span><div class="conflicts-batch-actions"><button type="button" class="warn" data-a="trashConflicts" ${disabled}>Delete Selected${countLabel}</button><button type="button" class="primary" data-a="keepBothConflicts" ${disabled}>Keep Both (Selected)${countLabel}</button></div></div>`;
  if(conflictGroups===null) {
   if(!conflictsLoading)loadConflictDetails();
   return '<div class="conflicts-view">'+headerBar+'<div class="noresults">Loading conflict thumbnails, file sizes, and page counts…</div></div>';
@@ -680,8 +745,8 @@ function renderConflictsHTML(visibleConflictRows) {
   return `<div class="conflict-group">
    <div class="conflict-group-head">
     <div class="conflict-group-title">
-     <b>${esc(g.proposed)}</b>
-     <span>${g.items.length} conflicting file${g.items.length===1?'':'s'} — ${esc(g.detail||'')}</span>
+     <b title="${esc(g.target||g.proposed)}">${esc(g.proposed)}</b>
+     <span>${g.items.length} conflicting file${g.items.length===1?'':'s'} — ${esc(g.detail||'')}</span>${g.target&&g.target!==g.proposed?`<span class="conflict-target" title="${esc(g.target)}">Destination: ${esc(g.target)}</span>`:''}
     </div>
     <div class="conflict-group-actions">
      <span class="conflict-badge ${esc(g.classification)}">${esc(g.classificationLabel)}</span>
@@ -690,7 +755,7 @@ function renderConflictsHTML(visibleConflictRows) {
    </div>
    <div class="conflict-cards">${g.items.map(item=>{
     const isSuggested=item.id===g.suggestedKeepId&&g.items.length>=2;
-    return `<div class="conflict-card ${isSuggested?'suggested':''}">
+    return `<div class="conflict-card ${isSuggested?'suggested':''} ${selected.has(item.id)?'selected':''}" data-conflict-card="${item.id}">
      <div class="conflict-thumb">${item.dataUrl?`<img src="${item.dataUrl}" alt="Cover of ${esc(item.name)}">`:'No preview'}</div>
      <div class="conflict-card-body">
       <div class="conflict-card-top">
@@ -706,7 +771,7 @@ function renderConflictsHTML(visibleConflictRows) {
       <div class="conflict-card-actions">
        <button type="button" data-a="edit" data-id="${item.id}" ${dis()}>Edit</button>
        <button type="button" data-a="reveal" data-id="${item.id}" ${dis()}>Reveal</button>
-       <button type="button" class="warn" data-a="trashConflict" data-id="${item.id}" ${(!canDelete||busy)?'disabled':''} title="${canDelete?'Move this duplicate to the Windows Recycle Bin':'At least one copy must be kept'}">Delete to Recycle Bin</button>
+       <button type="button" class="warn" data-a="trashConflict" data-id="${item.id}" ${(!canDelete||busy)?'disabled':''} title="${canDelete?'Move this duplicate to the Windows Recycle Bin, or to _Deleted_Duplicates if the Recycle Bin is unavailable':'At least one copy must be kept'}">Delete to Recycle Bin</button>
       </div>
      </div>
     </div>`;

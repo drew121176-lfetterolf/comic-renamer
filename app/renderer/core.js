@@ -188,7 +188,11 @@ function renderFilenameSegment(tpl,vals,meta,ext) {
  if(suffix)name=name+' ('+suffix+')';
  if(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name))name='_'+name;
  const max=Math.max(20,240-ext.length);
- if(name.length>max)name=clean(name.slice(0,max).replace(/[\uD800-\uDBFF]$/,''));
+ if(name.length>max){
+  const ending=suffix?' ('+suffix+')':'';
+  if(ending&&ending.length<max-10)name=clean(name.slice(0,max-ending.length).replace(/[\uD800-\uDBFF]$/,''))+ending;
+  else name=clean(name.slice(0,max).replace(/[\uD800-\uDBFF]$/,''));
+ }
  return name+ext;
 }
 function renderFolderSegment(seg,vals,st) {

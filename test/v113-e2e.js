@@ -12,7 +12,7 @@ module.exports=async(win,{app,host})=>{
  win.webContents.on('console-message',e=>{if(e.level==='error'||e.level===3)result.errors.push(e.message);});
  try {
   await sleep(700);await until('!busy');
-  assert.match(await ev("document.querySelector('header h1').innerText"),/v1\.1\.4/);
+  assert.match(await ev("document.querySelector('header h1').innerText"),/v1\.1\.5/);
   await click('[data-a=pick]');await until('!busy&&S.rows.length===6');
   await click('[data-a=settings]');
   assert.equal(await ev("$('#sSaveLookupCache').checked"),true);
