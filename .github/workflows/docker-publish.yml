@@ -28,6 +28,23 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3 \
+            python3-pil \
+            tesseract-ocr \
+            tesseract-ocr-eng \
+            fonts-dejavu-core \
+            libvips-tools \
+            zbar-tools \
+            libarchive-tools \
+            unzip
+          sudo rm -rf /var/lib/apt/lists/*
+          python3 -c 'from PIL import Image; print("Pillow available")'
+          tesseract --version
+
       - name: Run automated test suite
         working-directory: docker
         run: npm test
