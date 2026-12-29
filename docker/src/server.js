@@ -7,7 +7,7 @@ const C = require('./core/core');
 const { createHost } = require('./core/host');
 
 const APP_NAME = 'Comic Renamer';
-const APP_VERSION = '1.3.1';
+const APP_VERSION = '1.3.2';
 const DELETED_DIR = '_Deleted_Duplicates';
 const SKIP_DIR = /^(\$RECYCLE\.BIN|System Volume Information|@eaDir|#recycle|#snapshot|\.Trash.*|\.recycle|_Deleted_Duplicates)$/i;
 

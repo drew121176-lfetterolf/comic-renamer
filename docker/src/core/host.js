@@ -111,9 +111,11 @@ function createHost(opts) {
  const saveCompact=(name,data)=>{const p=path.join(dir,name);fs.writeFileSync(p+'.tmp',JSON.stringify(data),{mode:0o600});fs.renameSync(p+'.tmp',p);};
 
  let settings=Object.assign({},C.DEFAULTS,load('settings.json',{}));
+ const savedOcrSettings=load('settings.json',{})||{};
  let publisherMemory=Object.assign(Object.create(null),load('publisher-memory.json',{}));
  let scanIndex=Object.assign(Object.create(null),load('scan-index.json',{}));
  const localGcd=createLocalGcd(settings.gcdDbPath||'');
+ coverOcr.configureGpuOcr({idleSeconds:savedOcrSettings.ocrGpuIdleSeconds??null,minFreeMb:savedOcrSettings.ocrGpuMinFreeMb??null});
 
  // Byte-budgeted LRU cover cache (default 2.5 GB, configurable via COVER_CACHE_MB)
  const coverCacheMb=Math.max(32,Number(opts.coverCacheMb||process.env.COVER_CACHE_MB||2560)||2560);
@@ -288,6 +290,8 @@ function createHost(opts) {
    next.outputDir=String(next.outputDir||'').trim();
    next.gcdDbPath=String(next.gcdDbPath||'').trim();
    if(!['off','cpu','gpu'].includes(next.coverOcrEngine))next.coverOcrEngine='cpu';
+   {const v=Number(next.ocrGpuIdleSeconds);next.ocrGpuIdleSeconds=(next.ocrGpuIdleSeconds===''||next.ocrGpuIdleSeconds===null||next.ocrGpuIdleSeconds===undefined||!Number.isFinite(v)||v<0)?60:Math.min(86400,Math.round(v));}
+   {const v=Number(next.ocrGpuMinFreeMb);next.ocrGpuMinFreeMb=(next.ocrGpuMinFreeMb===''||next.ocrGpuMinFreeMb===null||next.ocrGpuMinFreeMb===undefined||!Number.isFinite(v)||v<0)?1500:Math.min(65536,Math.round(v));}
    next.visualDuplicatesEnabled=next.visualDuplicatesEnabled!==false;
    if(!['strict','normal','loose'].includes(next.visualDuplicateSensitivity))next.visualDuplicateSensitivity='normal';
    return next;
@@ -954,6 +958,7 @@ function createHost(opts) {
      const s=validateSettings(a);save('settings.json',s);
      const changed=s.metronUser!==settings.metronUser||s.metronPassword!==settings.metronPassword;
      settings=s;lookup.setPersistence(s.saveLookupCache);
+     coverOcr.configureGpuOcr({idleSeconds:s.ocrGpuIdleSeconds,minFreeMb:s.ocrGpuMinFreeMb});
      localGcd.setPath(s.gcdDbPath||'');
      if(changed)lookup.resetMetron();
      return view();

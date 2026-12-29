@@ -51,7 +51,7 @@ const DEFAULTS = {
  saveLookupCache:true, writeComicInfo:false, metronUser:'', metronPassword:'',
  outputDir:'', unknownPublisherFolder:'_Unknown Publisher', unknownYearFolder:'_Unknown Year',
  unknownDecadeFolder:'_Unknown Decade', removeEmptyFolders:false, gcdDbPath:'',
- coverOcrEngine:'cpu', visualDuplicatesEnabled:true, visualDuplicateSensitivity:'normal'
+ coverOcrEngine:'cpu', ocrGpuIdleSeconds:60, ocrGpuMinFreeMb:1500, visualDuplicatesEnabled:true, visualDuplicateSensitivity:'normal'
 };
 const VALID_TOKENS=['series','issue','volume','publisher','date','year','decade','letter','title'];
 const FOLDER_PRESETS=[

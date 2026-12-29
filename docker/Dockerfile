@@ -5,7 +5,7 @@ ARG ENABLE_GPU=1
 LABEL org.opencontainers.image.title="Comic Renamer" \
       org.opencontainers.image.description="Comic book renamer with Web UI, Android remote API, local comics.org GCD SQLite support, Visual Duplicate Detection, and CPU/NVIDIA GPU Cover OCR for Unraid" \
       org.opencontainers.image.source="https://github.com/drew121176-lfetterolf/comic-renamer" \
-      org.opencontainers.image.version="1.3.0"
+      org.opencontainers.image.version="1.3.2"
 
 RUN (sed -i 's/Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true) \
   && apt-get update \

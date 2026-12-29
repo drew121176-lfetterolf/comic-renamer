@@ -202,7 +202,7 @@ describe('Comic Renamer Unraid Docker API Contract', () => {
     assert.deepEqual(r.data, {
       ok: true,
       app: 'Comic Renamer',
-      version: '1.3.1',
+      version: '1.3.2',
       comicsRoot,
       configDir
     });

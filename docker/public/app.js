@@ -169,7 +169,7 @@
           <div class="brand">
             <img src="/logo.png" alt="Logo">
             <h1>Comic Renamer</h1>
-            <span class="pill" id="versionPill">Unraid Docker v1.3.1</span>
+            <span class="pill" id="versionPill">Unraid Docker v1.3.2</span>
             <span id="gcdPillWrap"></span>
           </div>
           <div class="actions">
@@ -285,7 +285,7 @@
 
   function renderHeaderAndToolbar() {
     const verPill = document.getElementById('versionPill');
-    if (verPill) verPill.textContent = 'Unraid Docker v' + (S.health ? S.health.version : '1.3.1');
+    if (verPill) verPill.textContent = 'Unraid Docker v' + (S.health ? S.health.version : '1.3.2');
 
     const gcd = S.state.gcdStatus || {};
     const gcdPillWrap = document.getElementById('gcdPillWrap');
@@ -610,7 +610,7 @@
     const lc = S.state.lookupCache || {};
     f.innerHTML = `
       <span>Root: ${esc(S.state.root || (S.health && S.health.comicsRoot) || '/comics')} · ${c.all.toLocaleString()} comic(s)</span>
-      <span>v${esc(S.health ? S.health.version : '1.3.1')} · Publisher memory: ${S.state.publisherMemoryCount || 0} · Lookup cache: ${lc.entries || 0} (${fmtBytes(lc.bytes || 0)})</span>
+      <span>v${esc(S.health ? S.health.version : '1.3.2')} · Publisher memory: ${S.state.publisherMemoryCount || 0} · Lookup cache: ${lc.entries || 0} (${fmtBytes(lc.bytes || 0)})</span>
     `;
   }
 
@@ -1348,6 +1348,16 @@
                   </select>
                 </div>
                 <div class="field">
+                  <label>GPU OCR Idle Shutdown (seconds)</label>
+                  <input id="sOcrGpuIdle" type="number" min="0" max="86400" step="1" value="${esc(s.ocrGpuIdleSeconds ?? 60)}">
+                  <span class="hint">Frees the graphics card this many seconds after the last GPU cover scan (default 60). 0 = right away.</span>
+                </div>
+                <div class="field">
+                  <label>GPU Minimum Free Memory (MB)</label>
+                  <input id="sOcrGpuMinFree" type="number" min="0" max="65536" step="50" value="${esc(s.ocrGpuMinFreeMb ?? 1500)}">
+                  <span class="hint">If the GPU has less free memory than this, that cover is scanned on the CPU instead (default 1500).</span>
+                </div>
+                <div class="field">
                   <label>Visual Duplicate Sensitivity</label>
                   <select id="sVisualSensitivity">
                     <option value="strict" ${s.visualDuplicateSensitivity === 'strict' ? 'selected' : ''}>Strict (Hamming ≤ 4)</option>
@@ -1394,6 +1404,8 @@
       metronPassword: document.getElementById('sMetronPass').value,
       gcdDbPath: document.getElementById('sGcdPath').value,
       coverOcrEngine: document.getElementById('sCoverOcrEngine').value,
+      ocrGpuIdleSeconds: document.getElementById('sOcrGpuIdle').value === '' ? 60 : Number(document.getElementById('sOcrGpuIdle').value),
+      ocrGpuMinFreeMb: document.getElementById('sOcrGpuMinFree').value === '' ? 1500 : Number(document.getElementById('sOcrGpuMinFree').value),
       visualDuplicatesEnabled: document.getElementById('sVisualEnabled').checked,
       visualDuplicateSensitivity: document.getElementById('sVisualSensitivity').value
     });

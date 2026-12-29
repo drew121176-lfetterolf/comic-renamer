@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>Comic-Renamer</Name>
+  <Repository>ghcr.io/drew121176-lfetterolf/comic-renamer:latest</Repository>
+  <Registry>https://ghcr.io/drew121176-lfetterolf/comic-renamer</Registry>
+  <Network>bridge</Network>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/drew121176-lfetterolf/comic-renamer</Support>
+  <Project>https://github.com/drew121176-lfetterolf/comic-renamer</Project>
+  <Overview>Comic Renamer v1.3.2 server and Web UI for Unraid. Scans with parallel workers and a persisted scan index, maps local comics.org GCD SQLite into RAM, compares duplicate/variant conflicts side-by-side with high-res zoomable cover images, and renames/organizes comic libraries. Also pairs with the Comic Renamer Android app in Remote (Unraid Docker) mode.</Overview>
+  <Category>MediaApp:Books Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8787]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/drew121176-lfetterolf/comic-renamer/main/docker/unraid/my-comic-renamer.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/drew121176-lfetterolf/comic-renamer/main/docker/public/logo.png</Icon>
+  <Config Name="Web UI &amp; API Port" Target="8787" Default="7887" Mode="tcp" Description="Port for the Web UI and Android Remote API" Type="Port" Display="always" Required="true" Mask="false">7887</Config>
+  <Config Name="Comics Library" Target="/comics" Default="/mnt/user/Comics" Mode="rw" Description="Your Unraid Comics share" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/Comics</Config>
+  <Config Name="AppData Config" Target="/config" Default="/mnt/user/appdata/comic-renamer" Mode="rw" Description="Stores settings, lookup cache, scan index, and optional local comics.org GCD .db file" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/comic-renamer</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="Unraid nobody user ID (99)" Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Unraid users group ID (100)" Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="UMASK" Target="UMASK" Default="000" Mode="" Description="File permissions mask so Windows SMB shares stay writable" Type="Variable" Display="advanced" Required="false" Mask="false">000</Config>
+  <Config Name="Scan Workers" Target="SCAN_WORKERS" Default="8" Mode="" Description="Number of parallel archive scan workers" Type="Variable" Display="advanced" Required="false" Mask="false">8</Config>
+  <Config Name="Cover Cache (MB)" Target="COVER_CACHE_MB" Default="2560" Mode="" Description="Max RAM for cached cover thumbnails in MB (default 2560 = 2.5 GB)" Type="Variable" Display="advanced" Required="false" Mask="false">2560</Config>
+  <Config Name="GPU OCR Idle Shutdown (seconds)" Target="OCR_GPU_IDLE_SECONDS" Default="60" Mode="" Description="Seconds after the last GPU cover scan before the GPU OCR worker exits and frees graphics memory (default 60). Settings in the Web UI override this." Type="Variable" Display="advanced" Required="false" Mask="false">60</Config>
+  <Config Name="GPU Minimum Free Memory (MB)" Target="OCR_GPU_MIN_FREE_MB" Default="1500" Mode="" Description="If the GPU has less free memory than this when a GPU cover scan starts, that cover is scanned on the CPU instead (default 1500)." Type="Variable" Display="advanced" Required="false" Mask="false">1500</Config>
+</Container>

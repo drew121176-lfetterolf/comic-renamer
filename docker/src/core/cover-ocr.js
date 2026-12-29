@@ -90,12 +90,111 @@ async function runCpuOcr(imagePath) {
   return String(stdout || '').trim();
 }
 
-let gpuWorkerProc = null;
-let gpuWorkerReady = null;
+// ---------------------------------------------------------------------------
+// GPU OCR worker lifecycle (v1.3.2)
+//
+// The EasyOCR/PyTorch worker holds ~all of a 5 GB Quadro P2000 while it lives,
+// so it is now:
+//   * started lazily on the first GPU OCR job,
+//   * shut down after OCR_GPU_IDLE_SECONDS (default 60) with no GPU jobs,
+//     which releases all of its VRAM,
+//   * respawned on demand for the next job,
+//   * skipped (CPU OCR used instead) when the GPU has less than
+//     OCR_GPU_MIN_FREE_MB (default 1500) MiB free,
+//   * killed on container shutdown (closeWorker / SIGTERM / SIGINT / exit).
+// Settings can override the env defaults via configureGpuOcr().
+// ---------------------------------------------------------------------------
+let gpuWorkerProc = null;      // current child process (may still be starting)
+let gpuWorkerReady = null;     // Promise<{proc, gpu, device}> for the current worker
 let gpuWorkerQueue = Promise.resolve();
 let gpuLineBuf = '';
 let gpuResolve = null;
 let gpuReject = null;
+let gpuPendingJobs = 0;        // jobs queued or running (including CPU-fallback decisions)
+let gpuIdleTimer = null;
+let gpuStopping = null;        // Promise that resolves once a stopping worker has fully exited
+let gpuShuttingDown = false;
+const gpuOverrides = { idleSeconds: null, minFreeMb: null };
+
+function logOcr(msg) {
+  try { console.log('[Comic Renamer] Cover OCR: ' + msg); } catch {}
+}
+
+function configureGpuOcr(opts = {}) {
+  if (opts && Object.prototype.hasOwnProperty.call(opts, 'idleSeconds')) {
+    const n = Number(opts.idleSeconds);
+    gpuOverrides.idleSeconds = (opts.idleSeconds === null || opts.idleSeconds === '' || opts.idleSeconds === undefined || !Number.isFinite(n) || n < 0) ? null : n;
+  }
+  if (opts && Object.prototype.hasOwnProperty.call(opts, 'minFreeMb')) {
+    const n = Number(opts.minFreeMb);
+    gpuOverrides.minFreeMb = (opts.minFreeMb === null || opts.minFreeMb === '' || opts.minFreeMb === undefined || !Number.isFinite(n) || n < 0) ? null : n;
+  }
+}
+
+function envNumber(name, def) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return def;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : def;
+}
+
+function getGpuIdleSeconds() {
+  if (gpuOverrides.idleSeconds !== null) return gpuOverrides.idleSeconds;
+  return envNumber('OCR_GPU_IDLE_SECONDS', 60);
+}
+
+function getGpuMinFreeMb() {
+  if (gpuOverrides.minFreeMb !== null) return gpuOverrides.minFreeMb;
+  return envNumber('OCR_GPU_MIN_FREE_MB', 1500);
+}
+
+function clearGpuIdleTimer() {
+  if (gpuIdleTimer) { clearTimeout(gpuIdleTimer); gpuIdleTimer = null; }
+}
+
+function scheduleGpuIdleShutdown() {
+  clearGpuIdleTimer();
+  if (gpuShuttingDown || !gpuWorkerProc || gpuPendingJobs > 0) return;
+  const ms = Math.max(0, getGpuIdleSeconds() * 1000);
+  gpuIdleTimer = setTimeout(() => {
+    gpuIdleTimer = null;
+    // Re-check at fire time: a new job may have arrived after this timer was scheduled.
+    if (gpuPendingJobs > 0 || !gpuWorkerProc) return;
+    logOcr('GPU worker idle for ' + getGpuIdleSeconds() + 's — shutting it down to free GPU memory.');
+    stopGpuWorker('idle');
+  }, ms);
+}
+
+// Ask the worker to quit cleanly (it frees CUDA memory on exit), then force-kill if it lingers.
+// Resolves only after the process has actually exited, so a respawn never overlaps the old worker.
+function stopGpuWorker(reason) {
+  clearGpuIdleTimer();
+  const proc = gpuWorkerProc;
+  if (!proc) return gpuStopping || Promise.resolve();
+  if (gpuStopping && gpuStopping.proc === proc) return gpuStopping;
+  gpuWorkerReady = null; // new jobs must not reuse a worker that is shutting down
+  let resolveDone;
+  const done = new Promise(r => { resolveDone = r; });
+  done.proc = proc;
+  gpuStopping = done;
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(killTimer);
+    if (gpuWorkerProc === proc) { gpuWorkerProc = null; gpuLineBuf = ''; }
+    if (gpuStopping === done) gpuStopping = null;
+    resolveDone();
+  };
+  const killTimer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 5000);
+  proc.once('exit', finish);
+  proc.once('close', finish);
+  try { proc.stdin.write(JSON.stringify({ cmd: 'quit' }) + '\n'); } catch {}
+  try { proc.stdin.end(); } catch {}
+  // If it already exited, 'exit' won't fire again.
+  if (proc.exitCode !== null || proc.signalCode !== null) finish();
+  return done;
+}
 
 function resetGpuWorker(err) {
   if (gpuReject) {
@@ -109,19 +208,33 @@ function resetGpuWorker(err) {
 
 function ensureGpuWorker() {
   if (gpuWorkerReady) return gpuWorkerReady;
-  const script = path.join(__dirname, 'gpu_ocr.py');
+  const script = process.env.OCR_GPU_SCRIPT || path.join(__dirname, 'gpu_ocr.py');
   const py = findOcrPython();
-  gpuWorkerReady = new Promise((resolve, reject) => {
+  let spawnedProc = null;
+  const ready = new Promise((resolve, reject) => {
     const proc = spawn(py, ['-u', script, '--worker'], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: Object.assign({}, process.env, { EASYOCR_MODULE_PATH: process.env.EASYOCR_MODULE_PATH || '/config/ocr-models' })
+      env: Object.assign({}, process.env, {
+        EASYOCR_MODULE_PATH: process.env.EASYOCR_MODULE_PATH || '/config/ocr-models',
+        OCR_GPU_MIN_FREE_MB: String(getGpuMinFreeMb()),
+        PYTORCH_CUDA_ALLOC_CONF: process.env.PYTORCH_CUDA_ALLOC_CONF || 'expandable_segments:True'
+      })
     });
     gpuWorkerProc = proc;
+    spawnedProc = proc;
     let settled = false;
     let readyBuf = '';
+    let stderrTail = '';
+    proc.stderr.on('data', chunk => { stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2000); });
+    proc.stdin.on('error', () => {}); // EPIPE if the worker dies mid-write; handled via 'exit'
+    const isCurrent = () => gpuWorkerProc === proc;
     const startupTimer = setTimeout(() => {
-      if (!settled) { settled = true; resetGpuWorker(new Error('GPU OCR worker startup timed out')); reject(new Error('GPU OCR worker startup timed out')); }
-    }, 60000);
+      if (!settled) {
+        settled = true;
+        if (isCurrent()) resetGpuWorker(new Error('GPU OCR worker startup timed out'));
+        reject(new Error('GPU OCR worker startup timed out'));
+      }
+    }, 120000);
     proc.stdout.on('data', chunk => {
       const text = chunk.toString('utf8');
       if (!settled) {
@@ -129,16 +242,30 @@ function ensureGpuWorker() {
         const nl = readyBuf.indexOf('\n');
         if (nl !== -1) {
           const first = readyBuf.slice(0, nl).trim();
-          gpuLineBuf = readyBuf.slice(nl + 1);
+          if (isCurrent()) gpuLineBuf = readyBuf.slice(nl + 1);
           clearTimeout(startupTimer);
           try {
             const msg = JSON.parse(first);
-            if (msg.ready) { settled = true; resolve({ proc, gpu: !!msg.gpu, device: msg.device || '' }); }
-            else { settled = true; resetGpuWorker(); reject(new Error(msg.error || 'GPU OCR worker failed')); }
-          } catch (e) { settled = true; resetGpuWorker(); reject(e); }
+            if (msg.ready) {
+              settled = true;
+              logOcr('GPU worker started on ' + (msg.device || (msg.gpu ? 'CUDA' : 'CPU')) + '.');
+              resolve({ proc, gpu: !!msg.gpu, device: msg.device || '' });
+            } else if (msg.busy) {
+              settled = true;
+              const e = new Error(msg.error || 'GPU busy');
+              e.gpuBusy = true;
+              e.freeMb = msg.freeMb;
+              reject(e);
+            } else {
+              settled = true;
+              if (isCurrent()) resetGpuWorker();
+              reject(new Error(msg.error || 'GPU OCR worker failed'));
+            }
+          } catch (e) { settled = true; if (isCurrent()) resetGpuWorker(); reject(e); }
         }
         return;
       }
+      if (!isCurrent()) return;
       gpuLineBuf += text;
       let idx;
       while ((idx = gpuLineBuf.indexOf('\n')) !== -1) {
@@ -152,26 +279,105 @@ function ensureGpuWorker() {
         }
       }
     });
-    proc.on('error', err => { clearTimeout(startupTimer); if (!settled) { settled = true; reject(err); } resetGpuWorker(err); });
-    proc.on('exit', () => { clearTimeout(startupTimer); if (!settled) { settled = true; reject(new Error('GPU OCR worker exited')); } resetGpuWorker(new Error('GPU OCR worker exited')); });
+    proc.on('error', err => {
+      clearTimeout(startupTimer);
+      if (!settled) { settled = true; reject(err); }
+      if (isCurrent()) resetGpuWorker(err);
+    });
+    proc.on('exit', (code, signal) => {
+      clearTimeout(startupTimer);
+      if (!settled) {
+        settled = true;
+        const e = new Error('GPU OCR worker exited' + (stderrTail ? ': ' + stderrTail.trim().split(/\r?\n/).pop() : ''));
+        reject(e);
+      }
+      // Only reset if this is still the active worker; a late exit from an old
+      // worker must never kill a newly spawned one.
+      if (isCurrent() && !(gpuStopping && gpuStopping.proc === proc)) {
+        resetGpuWorker(new Error('GPU OCR worker exited'));
+      }
+    });
   });
-  return gpuWorkerReady;
+  ready.proc = spawnedProc;
+  gpuWorkerReady = ready;
+  ready.catch(() => {});
+  return ready;
+}
+
+// Returns free VRAM in MiB, or null if it can't be determined.
+async function queryFreeVramMb() {
+  if (process.env.OCR_GPU_FREE_MB_OVERRIDE !== undefined && process.env.OCR_GPU_FREE_MB_OVERRIDE !== '') {
+    const n = Number(process.env.OCR_GPU_FREE_MB_OVERRIDE);
+    return Number.isFinite(n) ? n : null;
+  }
+  try {
+    const { stdout } = await runExec('nvidia-smi', ['--query-gpu=memory.free', '--format=csv,noheader,nounits'], { timeout: 4000 });
+    const first = stdout.split(/\r?\n/).map(s => s.trim()).find(Boolean);
+    const n = Number(first);
+    return Number.isFinite(n) ? n : null;
+  } catch { return null; }
+}
+
+class GpuBusyError extends Error {
+  constructor(msg, freeMb) { super(msg); this.gpuBusy = true; this.freeMb = freeMb; }
 }
 
 function runGpuOcr(imagePath) {
+  gpuPendingJobs++;
+  clearGpuIdleTimer();
   const task = gpuWorkerQueue.then(async () => {
-    const { proc } = await ensureGpuWorker();
-    return new Promise((resolve, reject) => {
-      gpuResolve = msg => {
-        if (msg && msg.ok) resolve({ text: String(msg.text || '').trim(), gpu: !!msg.gpu });
-        else reject(new Error((msg && msg.error) || 'GPU OCR failed'));
-      };
-      gpuReject = reject;
-      proc.stdin.write(JSON.stringify({ path: imagePath }) + '\n');
-    });
+    // Wait for any idle shutdown in progress so we never talk to a dying worker.
+    if (gpuStopping) { try { await gpuStopping; } catch {} }
+    if (gpuShuttingDown) throw new Error('Comic Renamer is shutting down.');
+
+    // Busy-card check only matters when we would load the model fresh.
+    if (!gpuWorkerProc) {
+      const need = getGpuMinFreeMb();
+      if (need > 0) {
+        const free = await queryFreeVramMb();
+        if (free !== null && free < need) {
+          throw new GpuBusyError('GPU busy: ' + Math.round(free) + ' MiB free, need ' + Math.round(need) + ' MiB', free);
+        }
+      }
+    }
+    if (gpuStopping) { try { await gpuStopping; } catch {} }
+
+    let proc;
+    try {
+      ({ proc } = await ensureGpuWorker());
+    } catch (e) {
+      // Worker refused to load because the card is busy: make sure it is gone.
+      if (e && e.gpuBusy && gpuWorkerProc && !gpuStopping) stopGpuWorker('busy');
+      throw e;
+    }
+    if (gpuStopping && gpuStopping.proc === proc) { await gpuStopping; return runGpuOcrInline(imagePath); }
+    return sendGpuJob(proc, imagePath);
   });
-  gpuWorkerQueue = task.catch(() => {});
-  return task;
+  const wrapped = task.finally(() => {
+    gpuPendingJobs--;
+    if (gpuPendingJobs === 0) scheduleGpuIdleShutdown();
+  });
+  gpuWorkerQueue = wrapped.catch(() => {});
+  return wrapped;
+}
+
+// Used only if the worker began stopping between ready and send (should be rare).
+async function runGpuOcrInline(imagePath) {
+  if (gpuStopping) { try { await gpuStopping; } catch {} }
+  const { proc } = await ensureGpuWorker();
+  return sendGpuJob(proc, imagePath);
+}
+
+function sendGpuJob(proc, imagePath) {
+  return new Promise((resolve, reject) => {
+    gpuResolve = msg => {
+      if (msg && msg.ok) resolve({ text: String(msg.text || '').trim(), gpu: !!msg.gpu });
+      else reject(new Error((msg && msg.error) || 'GPU OCR failed'));
+    };
+    gpuReject = reject;
+    try { proc.stdin.write(JSON.stringify({ path: imagePath }) + '\n'); }
+    catch (e) { gpuResolve = null; gpuReject = null; reject(e); }
+  });
 }
 
 const NOISE_RE = /^(?:direct\s+edition|newsstand\s+edition|variant\s+edition|collector'?s?\s+item|approved\s+by\s+the\s+comics\s+code|comics\s+code\s+authority|rated\s+[a-z0-9+]+|parental\s+advisory|mature\s+readers|all\s+ages|teen\+?|us\s*\$|can\s*\$|uk\s*£|\$\d+(?:\.\d{2})?|\d{5,}|www\.|http)/i;
@@ -254,14 +460,18 @@ async function scanCoverBuffer(buffer, mimeType, opts = {}) {
         const res = await runGpuOcr(tmp);
         text = res.text;
         engineUsed = res.gpu ? 'gpu' : 'gpu-cpu';
-      } catch {
+      } catch (err) {
+        const busy = !!(err && err.gpuBusy);
+        if (busy) logOcr((err.message || 'GPU busy') + ' — using CPU OCR for this cover.');
+        else logOcr('GPU OCR unavailable (' + ((err && err.message) || 'unknown error') + ') — using CPU OCR for this cover.');
         text = await runCpuOcr(tmp);
-        engineUsed = 'cpu-fallback';
+        engineUsed = busy ? 'cpu-busy-fallback' : 'cpu-fallback';
       }
     } else {
       text = await runCpuOcr(tmp);
       engineUsed = 'cpu';
     }
+    if (engine === 'gpu') logOcr('engine used: ' + engineUsed + '.');
     const parsed = parseCoverText(text, barcode);
     return { barcode, text, parsed, engineUsed };
   } finally {
@@ -270,9 +480,36 @@ async function scanCoverBuffer(buffer, mimeType, opts = {}) {
 }
 
 function closeWorker() {
-  if (gpuWorkerProc) { try { gpuWorkerProc.stdin.write(JSON.stringify({ cmd: 'quit' }) + '\n'); } catch {} }
+  gpuShuttingDown = true;
+  clearGpuIdleTimer();
+  const proc = gpuWorkerProc;
+  if (proc) {
+    try { proc.stdin.write(JSON.stringify({ cmd: 'quit' }) + '\n'); } catch {}
+    try { proc.stdin.end(); } catch {}
+    try { proc.kill('SIGTERM'); } catch {}
+  }
   resetGpuWorker();
 }
+
+function getGpuWorkerState() {
+  return {
+    running: !!gpuWorkerProc,
+    pid: gpuWorkerProc ? gpuWorkerProc.pid : null,
+    pendingJobs: gpuPendingJobs,
+    stopping: !!gpuStopping,
+    idleSeconds: getGpuIdleSeconds(),
+    minFreeMb: getGpuMinFreeMb()
+  };
+}
+
+let exitHooksInstalled = false;
+function installExitHooks() {
+  if (exitHooksInstalled) return;
+  exitHooksInstalled = true;
+  // Belt and braces: if the Node process exits for any reason, don't leave the GPU worker behind.
+  process.on('exit', () => { if (gpuWorkerProc) { try { gpuWorkerProc.kill('SIGKILL'); } catch {} } });
+}
+installExitHooks();
 
 module.exports = {
   detectGpuStatus,
@@ -281,5 +518,8 @@ module.exports = {
   runGpuOcr,
   parseCoverText,
   scanCoverBuffer,
-  closeWorker
+  closeWorker,
+  configureGpuOcr,
+  getGpuWorkerState,
+  queryFreeVramMb
 };
